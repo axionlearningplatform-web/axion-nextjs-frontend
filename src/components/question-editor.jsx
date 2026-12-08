@@ -11,7 +11,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 
-import { cn } from "@/lib/utils"
+import { cn, createId } from "@/lib/utils"
 import fetcher from "@/lib/fetcher"
 import { subjectIsMathematics } from "@/lib/subjectMath"
 
@@ -33,7 +33,7 @@ import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 
 const emptySolution = (name = "Main Solution", isPreferred = true) => ({
-  id: crypto.randomUUID(),
+  id: createId(),
   name,
   is_preferred: isPreferred,
   sample_solution: "",
@@ -84,7 +84,7 @@ function hasProceduralMode(modes = []) {
 }
 
 const emptyPart = (index = 0, answerModes = ["proof"]) => ({
-  id: crypto.randomUUID(),
+  id: createId(),
   label: String.fromCharCode(97 + index),
   text: "",
   marks: 1,
@@ -102,7 +102,7 @@ const emptyPart = (index = 0, answerModes = ["proof"]) => ({
 })
 
 const emptyTikzVisual = (index = 0) => ({
-  id: crypto.randomUUID(),
+  id: createId(),
   name: `Visual ${index + 1}`,
   code: "",
   svg: "",
@@ -110,7 +110,7 @@ const emptyTikzVisual = (index = 0) => ({
 })
 
 const emptyMcqOption = (index = 0) => ({
-  id: crypto.randomUUID(),
+  id: createId(),
   letter: String.fromCharCode(65 + index),
   text: "",
 })
@@ -813,7 +813,7 @@ function normalizeSolutionsForState(solutions = [], legacyRequirements = [], leg
 
   const normalized = rows.map((solution, index) => {
     return {
-      id: solution.id || crypto.randomUUID(),
+      id: solution.id || createId(),
       name: solution.name || (index === 0 ? "Main Solution" : ""),
       is_preferred: Boolean(solution.is_preferred),
       sample_solution: solution.sample_solution || "",
@@ -1435,7 +1435,7 @@ export function QuestionEditor({
     setImportSource(initialData.import_source || "")
     setParts(
       (initialData.question_type === "mcq" ? [] : initialData.parts || []).map((part, index) => ({
-        id: part.id || crypto.randomUUID(),
+        id: part.id || createId(),
         label: part.label || String.fromCharCode(97 + index),
         text: part.text || "",
         marks: Number(part.marks || 1),

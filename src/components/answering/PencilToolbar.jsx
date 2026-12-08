@@ -1,4 +1,16 @@
-import { Eraser, Lock, LockOpen, PenLine, RotateCcw, RotateCw, SlidersHorizontal, Trash2 } from "lucide-react"
+import {
+  ChevronDown,
+  ChevronsLeft,
+  ChevronsRight,
+  Eraser,
+  Lock,
+  LockOpen,
+  PenLine,
+  RotateCcw,
+  RotateCw,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react"
 
 import { cn } from "@/lib/utils"
 
@@ -27,20 +39,19 @@ export default function PencilToolbar({
   activeTool,
   canRedo,
   canUndo,
+  collapsed = false,
   eraserPanelOpen = true,
   eraserSize,
-  lockedQuestionHeight = 0,
-  navbarHeight = 64,
   onClear,
   onRedo,
   onEraserSizeChange,
+  onToggleCollapsed,
   onToggleEraserPanel,
+  onTogglePenEraser,
   onToggleQuestionLock,
   onToolChange,
   onUndo,
   questionLocked = false,
-  rightOffset = 16,
-  sticky = false,
 }) {
   const eraserActive = activeTool === "stroke-eraser" || activeTool === "pixel-eraser"
   const eraserPresets = [
@@ -56,22 +67,27 @@ export default function PencilToolbar({
     onToolChange(nextTool)
   }
 
-  return (
-    <div
-      className={cn(
-        "grid justify-items-end gap-2 transition-[right,opacity] duration-[120ms] ease-out",
-        sticky ? "fixed z-50" : "absolute right-4 top-4 z-20"
-      )}
-      style={
-        sticky
-          ? {
-              top: `${navbarHeight + lockedQuestionHeight + 8}px`,
-              right: `${rightOffset}px`,
-            }
-          : undefined
-      }
-    >
+  // Positioning (sticky while the canvas is on screen) is owned by the parent.
+  if (collapsed) {
+    return (
       <div className="flex items-center gap-1.5 rounded-[12px] border border-white/[0.08] bg-[#15110e]/80 p-1.5 shadow-[0_14px_50px_rgba(0,0,0,0.34)] backdrop-blur-md">
+        <ToolButton label="Show toolbar" onClick={onToggleCollapsed}>
+          <ChevronsLeft className="size-4" />
+        </ToolButton>
+        <ToolButton active label="Switch pen / eraser (E)" onClick={onTogglePenEraser}>
+          {activeTool === "pen" ? <PenLine className="size-4" /> : <Eraser className="size-4" />}
+        </ToolButton>
+      </div>
+    )
+  }
+
+  return (
+    <div className="grid justify-items-end gap-2">
+      <div className="flex items-center gap-1.5 rounded-[12px] border border-white/[0.08] bg-[#15110e]/80 p-1.5 shadow-[0_14px_50px_rgba(0,0,0,0.34)] backdrop-blur-md">
+        <ToolButton label="Hide toolbar" onClick={onToggleCollapsed}>
+          <ChevronsRight className="size-4" />
+        </ToolButton>
+        <span className="mx-0.5 h-5 w-px bg-white/[0.08]" />
         <ToolButton active={activeTool === "pen"} label="Pen (P)" onClick={() => onToolChange("pen")}>
           <PenLine className="size-4" />
         </ToolButton>
@@ -110,8 +126,19 @@ export default function PencilToolbar({
               <SlidersHorizontal className="size-3.5" />
               Eraser size
             </span>
-            <span className="rounded-full border border-white/[0.06] bg-black/20 px-2 py-0.5 text-[11px] text-[#d8c4b0]">
-              {eraserSize}
+            <span className="flex items-center gap-1.5">
+              <span className="rounded-full border border-white/[0.06] bg-black/20 px-2 py-0.5 text-[11px] text-[#d8c4b0]">
+                {eraserSize}
+              </span>
+              <button
+                type="button"
+                aria-label="Hide eraser size"
+                title="Hide (tap the eraser again to reopen)"
+                onClick={onToggleEraserPanel}
+                className="inline-flex size-6 items-center justify-center rounded-[6px] border border-white/[0.06] text-[#8f8982] transition-colors hover:border-[#8b5e42]/65 hover:text-[#e8d6c4]"
+              >
+                <ChevronDown className="size-3.5" />
+              </button>
             </span>
           </div>
           <div className="grid gap-2">

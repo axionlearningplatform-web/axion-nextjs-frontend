@@ -28,7 +28,7 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import fetcher from "@/lib/fetcher"
-import { cn } from "@/lib/utils"
+import { cn, createId } from "@/lib/utils"
 
 const IMPORT_PARSE_URL = "/api/questions/import/parse/"
 const QUESTIONS_API_URL = "/api/questions/"
@@ -104,7 +104,7 @@ function emptyQuestionDraft(subject, importSource = "") {
 
 function draftToCandidate(draft, sourceMetadata = {}) {
   return {
-    temporary_id: `manual-${crypto.randomUUID()}`,
+    temporary_id: `manual-${createId()}`,
     question_text: draft.question_text || "Untitled question",
     latex: "",
     tikz_code: draft.tikz_code || "",

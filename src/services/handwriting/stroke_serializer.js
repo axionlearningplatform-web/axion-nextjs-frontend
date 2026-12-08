@@ -1,3 +1,4 @@
+import { createId } from "@/lib/utils"
 // stroke_serializer.js
 //
 // Lightweight stroke utilities. The performance-critical functions
@@ -10,7 +11,7 @@
 
 export function createStroke({ tool, color, width, points }) {
   return {
-    id: crypto.randomUUID(),
+    id: createId(),
     tool,
     color,
     width,
@@ -109,7 +110,7 @@ export function splitStrokeByEraser(stroke, eraserPoints, eraserRadius) {
 
   return segments.map((pts) => ({
     ...stroke,
-    id: crypto.randomUUID(),
+    id: createId(),
     points: pts,
     _outline: null,
   }))

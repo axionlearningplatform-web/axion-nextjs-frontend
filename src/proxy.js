@@ -11,7 +11,7 @@ const protectedRoutes = [
   "/subjects",
 ]
 
-export function middleware(request) {
+export function proxy(request) {
   const { pathname } = request.nextUrl
   const isProtectedRoute = protectedRoutes.some((route) =>
     pathname === route || pathname.startsWith(`${route}/`)

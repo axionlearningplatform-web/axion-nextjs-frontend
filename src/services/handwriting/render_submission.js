@@ -6,8 +6,8 @@
 //   • Eraser highlights
 //   • Export / renderPageToCanvas for AI marking
 //
-// perfect-freehand is called at most once per stroke (result is cached
-// on stroke._outline). Undo/redo never recomputes old strokes.
+// perfect-freehand is called at most once per stroke (outline and Path2D are
+// cached in WeakMaps keyed by the stroke). Undo/redo never recomputes old strokes.
 
 import { getStroke } from "perfect-freehand"
 
@@ -31,14 +31,16 @@ function getSvgPathFromStroke(points) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Stroke options — high quality, used only at commit time
 // ─────────────────────────────────────────────────────────────────────────────
-function getStrokeOptions(width) {
+// cutStart / cutEnd mark ends made by the pixel eraser: those ends are drawn
+// blunt instead of tapered, so a cut line looks cut rather than re-written.
+function getStrokeOptions(width, { cutStart = false, cutEnd = false } = {}) {
   return {
     size: width,
     thinning: 0.618,
     smoothing: 0.72,
     streamline: 0.62,
-    taperStart: 12,
-    taperEnd: 18,
+    taperStart: cutStart ? 0 : 12,
+    taperEnd: cutEnd ? 0 : 18,
     capStart: true,
     capEnd: true,
     simulatePressure: false,
@@ -46,14 +48,33 @@ function getStrokeOptions(width) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Outline cache — built once per stroke, stored on stroke._outline
+// Outline / Path2D caches — built once per stroke object, keyed by identity.
+// A WeakMap (instead of a field on the stroke) means copies made with
+// {...stroke} never inherit a stale outline, and saved data stays clean.
 // ─────────────────────────────────────────────────────────────────────────────
+const outlineCache = new WeakMap()
+const pathCache = new WeakMap()
+const highlightCache = new WeakMap()
+
 function getOrBuildOutline(stroke) {
-  if (!stroke._outline) {
+  let outline = outlineCache.get(stroke)
+  if (!outline) {
     const pts = stroke.points.map((p) => [p.x, p.y, p.pressure ?? 0.5])
-    stroke._outline = getStroke(pts, getStrokeOptions(stroke.width))
+    outline = getStroke(pts, getStrokeOptions(stroke.width, stroke))
+    outlineCache.set(stroke, outline)
   }
-  return stroke._outline
+  return outline
+}
+
+export function getStrokePath(stroke) {
+  let path = pathCache.get(stroke)
+  if (!path) {
+    const outline = getOrBuildOutline(stroke)
+    if (!outline?.length) return null
+    path = new Path2D(getSvgPathFromStroke(outline))
+    pathCache.set(stroke, path)
+  }
+  return path
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -61,53 +82,58 @@ function getOrBuildOutline(stroke) {
 // ─────────────────────────────────────────────────────────────────────────────
 export function drawStroke(ctx, stroke, { clean = false } = {}) {
   if (!stroke?.points?.length) return
-  const outline = getOrBuildOutline(stroke)
-  if (!outline?.length) return
+  const path = getStrokePath(stroke)
+  if (!path) return
 
   ctx.save()
   ctx.globalCompositeOperation =
     stroke.tool === "pixel-eraser" ? "destination-out" : "source-over"
   ctx.fillStyle = clean ? "#050505" : stroke.color || "#e8d8c7"
-  ctx.fill(new Path2D(getSvgPathFromStroke(outline)))
+  ctx.fill(path)
   ctx.restore()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Stroke eraser highlight — amber ring, no fill blob
 // ─────────────────────────────────────────────────────────────────────────────
-export function drawEraserHighlight(ctx, stroke) {
-  if (!stroke?.points?.length) return
+function getHighlightPaths(stroke) {
+  let paths = highlightCache.get(stroke)
+  if (paths) return paths
   const pts = stroke.points.map((p) => [p.x, p.y, p.pressure ?? 0.5])
-
-  const makeOutline = (extra) =>
-    getStroke(pts, {
+  const makePath = (extra) => {
+    const outline = getStroke(pts, {
       ...getStrokeOptions(stroke.width + extra),
       thinning: 0,
       taperStart: 0,
       taperEnd: 0,
     })
+    return outline?.length ? new Path2D(getSvgPathFromStroke(outline)) : null
+  }
+  paths = { outer: makePath(7), inner: makePath(1), border: makePath(3) }
+  highlightCache.set(stroke, paths)
+  return paths
+}
 
-  const outer = makeOutline(7)
-  const inner = makeOutline(1)
-  if (!outer?.length) return
+export function drawEraserHighlight(ctx, stroke) {
+  if (!stroke?.points?.length) return
+  const { outer, inner, border } = getHighlightPaths(stroke)
+  if (!outer) return
 
   ctx.save()
   ctx.globalAlpha = 0.15
   ctx.fillStyle = "#f6c8aa"
-  ctx.fill(new Path2D(getSvgPathFromStroke(outer)))
+  ctx.fill(outer)
   ctx.globalCompositeOperation = "destination-out"
   ctx.globalAlpha = 1
-  const innerPath = new Path2D(getSvgPathFromStroke(inner))
-  ctx.fill(innerPath)
+  if (inner) ctx.fill(inner)
   ctx.globalCompositeOperation = "source-over"
   ctx.globalAlpha = 0.75
   ctx.fillStyle = "#f6c8aa"
-  const border = makeOutline(3)
-  if (border?.length) {
-    ctx.fill(new Path2D(getSvgPathFromStroke(border)))
+  if (border) {
+    ctx.fill(border)
     ctx.globalCompositeOperation = "destination-out"
     ctx.globalAlpha = 1
-    ctx.fill(innerPath)
+    if (inner) ctx.fill(inner)
   }
   ctx.restore()
 }

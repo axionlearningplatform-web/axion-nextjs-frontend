@@ -1,55 +1,33 @@
 "use client"
 
 /**
- * HandwritingCanvas v3 — Incremental Ink Engine
+ * HandwritingCanvas v4 — Incremental Ink Engine
  *
- * ─────────────────────────────────────────────────────────────────────────
- * THE CORE ARCHITECTURAL CHANGE
- * ─────────────────────────────────────────────────────────────────────────
- * Previous architecture:              This architecture:
- *   pointermove → push point            pointermove → draw ONE segment (O(1))
- *   RAF → clearRect + redraw all        RAF → prediction layer only (cheap)
- *   = O(n²) over stroke lifetime        = O(1) per move, always
+ * Builds on v3 (append-only live ink + perfect-freehand on lift) and fixes the
+ * iPad issues found in testing:
  *
- * Every other "optimization" in v1/v2 was irrelevant while this existed.
- * A 500-point stroke redraws 500 segments per frame in the old model.
- * Here it draws exactly 1 segment per event, no matter how long the stroke.
+ *   • Coordinates are stored in PAGE units (820 x 1060), not screen pixels, so
+ *     ink lands under the Pencil at any display size (iPad portrait, zoom).
+ *   • Pixel eraser cuts the ink live and, on lift, really splits the strokes —
+ *     sparse samples are filled in first, so a long straight line is cut too,
+ *     and the stroke eraser then sees each piece separately.
+ *   • Stroke eraser deletes strokes the moment it touches them, testing the
+ *     whole movement between samples, so a quick swipe catches everything.
+ *     One swipe = one undo step, and undo restores the original drawing order.
+ *   • Hover highlight / eraser cursor are drawn without React re-renders, and
+ *     only from the current data (no "ghosts" of erased strokes).
+ *   • Lifting the pen never redraws the whole page (it is already on screen).
+ *   • Pencil / palm handling: the Pencil never scrolls the page (that used to
+ *     cancel fast strokes), palms are ignored, fingers can still scroll.
+ *   • Toolbar and page list use CSS sticky: they follow you down the page and
+ *     leave with the canvas. The toolbar can be collapsed.
  *
- * ─────────────────────────────────────────────────────────────────────────
  * LAYER STACK (bottom → top):
- * ┌─────────────────────────────────────────────────────────────────────┐
- * │ paperCanvas      — drawn once on mount/page-change, never touched   │
- * │ committedCanvas  — finished strokes (cumulative, freehand quality)  │
- * │ inkCanvas        — live ink: APPEND ONLY, never cleared mid-stroke  │
- * │ predCanvas       — RAF predicted ink, cleared every frame           │
- * │ activeCanvas     — pointer capture only (transparent, top layer)    │
- * └─────────────────────────────────────────────────────────────────────┘
- *
- * ─────────────────────────────────────────────────────────────────────────
- * PEN STROKE LIFECYCLE:
- *   pointerdown  → seed dot on inkCanvas
- *   pointermove  → append ONE segment to inkCanvas (O(1), no clear)
- *   pointerup    → clear inkCanvas, run perfect-freehand, blit to committed
- *
- * PIXEL ERASER LIFECYCLE:
- *   pointerdown  → destination-out circle on committedCanvas (instant)
- *   pointermove  → destination-out segment on committedCanvas (live, O(1))
- *   pointerup    → split stroke data, redraw committed from clean data
- *   Visual erase is immediate. Data reconciliation happens on lift.
- *
- * STROKE ERASER:
- *   Never draws anything on any canvas.
- *   Only maintains a Set<id> of highlighted strokes.
- *   Triggers committed redraw when the hit set changes.
- *   Removes on pointerup.
- *
- * ─────────────────────────────────────────────────────────────────────────
- * WHY NO clearRect ON inkCanvas DURING STROKE:
- *   clearRect forces the GPU to invalidate the entire canvas texture.
- *   On iPad, this takes ~2–5ms per frame. At 120Hz that's a 24–60% budget.
- *   By never clearing inkCanvas mid-stroke, we avoid this entirely.
- *   The raw segments look fine during writing; perfect-freehand replaces
- *   them instantly and invisibly on lift.
+ *   paperCanvas      — ruled paper, drawn once
+ *   committedCanvas  — finished strokes
+ *   inkCanvas        — live pen ink: append only, cleared on lift
+ *   overlayCanvas    — pen prediction while writing / stroke-eraser hover highlight
+ *   activeCanvas     — transparent pointer layer
  */
 
 import {
@@ -64,8 +42,16 @@ import {
 
 import PageNavigator from "@/components/answering/PageNavigator"
 import PencilToolbar from "@/components/answering/PencilToolbar"
-import { getStroke } from "perfect-freehand"
+import { createId } from "@/lib/utils"
 import { exportHandwrittenAnswer } from "@/services/handwriting/answer_export"
+import {
+  splitStrokeByEraserPath,
+  strokeHitBySegment,
+} from "@/services/handwriting/ink_geometry"
+import {
+  drawEraserHighlight,
+  drawStroke,
+} from "@/services/handwriting/render_submission"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -75,88 +61,43 @@ const PAGE_HEIGHT = 1060
 const PEN_COLOR = "#e8d6c4"
 const PEN_WIDTH = 4.4
 const DEFAULT_ERASER_SIZE = 24
+// After the Pencil was last seen (touching or hovering), touches on the page
+// are treated as a resting palm for this long and cannot scroll it.
+const PALM_GUARD_MS = 600
+// A touch contact at least this wide (CSS px) is a palm, not a fingertip.
+const PALM_MIN_DIAMETER = 44
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Geometry helpers
-// ─────────────────────────────────────────────────────────────────────────────
-function distanceToSegment(point, start, end) {
-  const dx = end.x - start.x
-  const dy = end.y - start.y
-  if (dx === 0 && dy === 0)
-    return Math.hypot(point.x - start.x, point.y - start.y)
-  const t = Math.max(
-    0,
-    Math.min(
-      1,
-      ((point.x - start.x) * dx + (point.y - start.y) * dy) /
-        (dx * dx + dy * dy)
-    )
-  )
-  return Math.hypot(
-    point.x - (start.x + t * dx),
-    point.y - (start.y + t * dy)
-  )
-}
-
-function strokeNearPoint(stroke, point, radius) {
-  const pts = stroke.points || []
-  if (!pts.length || !point) return false
-  if (pts.length === 1)
-    return Math.hypot(pts[0].x - point.x, pts[0].y - point.y) <= radius
-  for (let i = 1; i < pts.length; i++) {
-    if (distanceToSegment(point, pts[i - 1], pts[i]) <= radius) return true
-  }
-  return false
-}
-
-function strokeIntersectsPath(stroke, pathPoints, radius) {
-  for (const ep of pathPoints || []) {
-    if (strokeNearPoint(stroke, ep, radius)) return true
-  }
-  for (const p of stroke.points || []) {
-    for (let i = 1; i < (pathPoints || []).length; i++) {
-      if (distanceToSegment(p, pathPoints[i - 1], pathPoints[i]) <= radius)
-        return true
-    }
-  }
-  return false
+function isEraserTool(tool) {
+  return tool === "stroke-eraser" || tool === "pixel-eraser"
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Point creation — CSS/logical pixel space
+// Point creation — page units
 // ─────────────────────────────────────────────────────────────────────────────
-/** Uses pre-synced bounds — never call getBoundingClientRect on the hot path. */
 function createPoint(event, bounds) {
-  const x = event.clientX - bounds.left
-  const y = event.clientY - bounds.top
+  const x = ((event.clientX - bounds.left) * PAGE_WIDTH) / (bounds.width || PAGE_WIDTH)
+  const y = ((event.clientY - bounds.top) * PAGE_HEIGHT) / (bounds.height || PAGE_HEIGHT)
   let pressure
   if (event.pointerType === "pen") {
     pressure = Math.min(Math.max(event.pressure ?? 0.5, 0.08), 1.0)
   } else if (event.pressure > 0) {
     pressure = event.pressure
   }
-  return { x, y, pressure, timestamp: performance.now() }
+  return { x, y, pressure, timestamp: event.timeStamp || performance.now() }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Point thinning — accept coalesced samples, reject only true duplicates/jitter
-// ─────────────────────────────────────────────────────────────────────────────
+// Accept coalesced samples, reject only true duplicates/jitter.
 function shouldAddPoint(newPoint, lastPoint, velocityRef) {
   if (!lastPoint) return true
-  const dx = newPoint.x - lastPoint.x
-  const dy = newPoint.y - lastPoint.y
-  const dist = Math.hypot(dx, dy)
+  const dist = Math.hypot(newPoint.x - lastPoint.x, newPoint.y - lastPoint.y)
   if (velocityRef && newPoint.timestamp && lastPoint.timestamp) {
     const dt = Math.max(newPoint.timestamp - lastPoint.timestamp, 1)
     velocityRef.current = dist / dt
   }
-  // Coalesced hardware samples can be closely spaced at high stylus speed.
   return dist >= 0.5
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Chaikin smoothing — commit-time only
-// ─────────────────────────────────────────────────────────────────────────────
 function chaikinSmooth(points, iterations = 2) {
   if (points.length < 3) return points
   let pts = points
@@ -167,11 +108,13 @@ function chaikinSmooth(points, iterations = 2) {
         x: pts[j].x * 0.75 + pts[j + 1].x * 0.25,
         y: pts[j].y * 0.75 + pts[j + 1].y * 0.25,
         pressure: pts[j].pressure,
+        timestamp: pts[j].timestamp,
       })
       s.push({
         x: pts[j].x * 0.25 + pts[j + 1].x * 0.75,
         y: pts[j].y * 0.25 + pts[j + 1].y * 0.75,
         pressure: pts[j + 1].pressure,
+        timestamp: pts[j + 1].timestamp,
       })
     }
     s.push(pts[pts.length - 1])
@@ -180,43 +123,15 @@ function chaikinSmooth(points, iterations = 2) {
   return pts
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// perfect-freehand helpers — commit-time only
-// ─────────────────────────────────────────────────────────────────────────────
-const STROKE_OPTIONS = (width) => ({
-  size: width,
-  thinning: 0.618,
-  smoothing: 0.72,
-  streamline: 0.62,
-  taperStart: 12,
-  taperEnd: 18,
-  capStart: true,
-  capEnd: true,
-  simulatePressure: false,
-})
-
-function svgPath(points) {
-  if (!points.length) return ""
-  const d = points.reduce((acc, [x0, y0], i, arr) => {
-    const [x1, y1] = arr[(i + 1) % arr.length]
-    acc.push(x0, y0, (x0 + x1) / 2, (y0 + y1) / 2)
-    return acc
-  }, ["M", ...points[0], "Q"])
-  d.push("Z")
-  return d.join(" ")
+// Live ink width — cheap pressure + velocity bias (perfect-freehand on lift)
+function liveStrokeWidth(baseWidth, pressure, velocity) {
+  const p = pressure != null ? pressure : 0.55
+  const pressureMul = 0.62 + 0.38 * p
+  const velClamp = Math.min(Math.max(velocity, 0), 4.5)
+  const velocityMul = 1.05 - velClamp * 0.055
+  return baseWidth * pressureMul * Math.max(0.72, Math.min(velocityMul, 1.08))
 }
 
-function getOrBuildOutline(stroke) {
-  if (!stroke._outline) {
-    const pts = stroke.points.map((p) => [p.x, p.y, p.pressure ?? 0.5])
-    stroke._outline = getStroke(pts, STROKE_OPTIONS(stroke.width))
-  }
-  return stroke._outline
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Canvas drawing
-// ─────────────────────────────────────────────────────────────────────────────
 function drawPaper(ctx) {
   ctx.fillStyle = "#191410"
   ctx.fillRect(0, 0, PAGE_WIDTH, PAGE_HEIGHT)
@@ -235,100 +150,9 @@ function drawPaper(ctx) {
   ctx.stroke()
 }
 
-function drawCommittedStroke(ctx, stroke) {
-  if (!stroke?.points?.length) return
-  const outline = getOrBuildOutline(stroke)
-  if (!outline?.length) return
-  ctx.save()
-  ctx.globalCompositeOperation =
-    stroke.tool === "pixel-eraser" ? "destination-out" : "source-over"
-  ctx.fillStyle = stroke.color || PEN_COLOR
-  ctx.fill(new Path2D(svgPath(outline)))
-  ctx.restore()
-}
-
-function drawEraserHighlight(ctx, stroke) {
-  if (!stroke?.points?.length) return
-  const pts = stroke.points.map((p) => [p.x, p.y, p.pressure ?? 0.5])
-  const makeOutline = (extra) =>
-    getStroke(pts, {
-      ...STROKE_OPTIONS(stroke.width + extra),
-      thinning: 0,
-      taperStart: 0,
-      taperEnd: 0,
-    })
-  const outer = makeOutline(7)
-  const inner = makeOutline(1)
-  if (!outer?.length) return
-  ctx.save()
-  ctx.globalAlpha = 0.15
-  ctx.fillStyle = "#f6c8aa"
-  ctx.fill(new Path2D(svgPath(outer)))
-  ctx.globalCompositeOperation = "destination-out"
-  ctx.globalAlpha = 1
-  const innerPath = new Path2D(svgPath(inner))
-  ctx.fill(innerPath)
-  ctx.globalCompositeOperation = "source-over"
-  ctx.globalAlpha = 0.75
-  ctx.fillStyle = "#f6c8aa"
-  const border = makeOutline(3)
-  if (border?.length) {
-    ctx.fill(new Path2D(svgPath(border)))
-    ctx.globalCompositeOperation = "destination-out"
-    ctx.globalAlpha = 1
-    ctx.fill(innerPath)
-  }
-  ctx.restore()
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Pixel eraser: split stroke by eraser path
-// ─────────────────────────────────────────────────────────────────────────────
-function splitStrokeByEraser(stroke, eraserPoints, eraserRadius) {
-  if (!eraserPoints?.length || stroke.tool === "pixel-eraser") return null
-  const points = stroke.points || []
-  if (points.length < 2) return null
-
-  const erased = points.map((p) => {
-    for (let i = 0; i < eraserPoints.length; i++) {
-      if (Math.hypot(p.x - eraserPoints[i].x, p.y - eraserPoints[i].y) <= eraserRadius)
-        return true
-      if (i > 0 && distanceToSegment(p, eraserPoints[i - 1], eraserPoints[i]) <= eraserRadius)
-        return true
-    }
-    return false
-  })
-
-  const segments = []
-  let current = null
-  for (let i = 0; i < points.length; i++) {
-    if (!erased[i]) {
-      if (!current) current = []
-      current.push(points[i])
-    } else {
-      if (current?.length >= 2) segments.push(current)
-      current = null
-    }
-  }
-  if (current?.length >= 2) segments.push(current)
-
-  if (segments.length === 0) return [] // fully erased
-  if (segments.length === 1 && segments[0].length === points.length) return null // unchanged
-
-  return segments.map((pts) => ({
-    ...stroke,
-    id: crypto.randomUUID(),
-    points: pts,
-    _outline: null, // force recompute
-  }))
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Page factory
-// ─────────────────────────────────────────────────────────────────────────────
 function createPage(index) {
   return {
-    id: crypto.randomUUID(),
+    id: createId(),
     page_number: index + 1,
     strokes: [],
     history: [],
@@ -336,24 +160,12 @@ function createPage(index) {
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Shared canvas class
-// ─────────────────────────────────────────────────────────────────────────────
 const LAYER_CLASS =
   "absolute inset-0 block h-full w-full touch-none select-none [touch-action:none] [-webkit-touch-callout:none] [-webkit-user-drag:none] [-webkit-user-select:none]"
+// Fingers may scroll over the page (pan only — no pinch or double-tap zoom);
+// the Pencil and palms are stopped by the touchstart guard below.
 const ACTIVE_CANVAS_CLASS =
-  "absolute inset-0 block h-full w-full select-none [-webkit-touch-callout:none] [-webkit-user-drag:none] [-webkit-user-select:none]"
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Live ink width — cheap pressure + velocity bias (no perfect-freehand here)
-// ─────────────────────────────────────────────────────────────────────────────
-function liveStrokeWidth(baseWidth, pressure, velocity) {
-  const p = pressure != null ? pressure : 0.55
-  const pressureMul = 0.62 + 0.38 * p
-  const velClamp = Math.min(Math.max(velocity, 0), 4.5)
-  const velocityMul = 1.05 - velClamp * 0.055
-  return baseWidth * pressureMul * Math.max(0.72, Math.min(velocityMul, 1.08))
-}
+  "absolute inset-0 block h-full w-full select-none [touch-action:pan-x_pan-y] [-webkit-touch-callout:none] [-webkit-user-drag:none] [-webkit-user-select:none]"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Component
@@ -370,43 +182,42 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
   },
   ref
 ) {
-  // ── 5 canvas layers ─────────────────────────────────────────────────────
-  const paperCanvasRef = useRef(null)     // static bg — drawn once
-  const committedCanvasRef = useRef(null) // finished strokes
-  const inkCanvasRef = useRef(null)       // live ink, APPEND ONLY
-  const predCanvasRef = useRef(null)      // RAF predicted ink
-  const activeCanvasRef = useRef(null)    // pointer events (transparent)
-  const handwritingShellRef = useRef(null)
-  const navigatorColumnRef = useRef(null)
-  const canvasWrapperRef = useRef(null)
+  const paperCanvasRef = useRef(null)
+  const committedCanvasRef = useRef(null)
+  const inkCanvasRef = useRef(null)
+  const overlayCanvasRef = useRef(null)
+  const activeCanvasRef = useRef(null)
+  const eraserRingRef = useRef(null)
+  const eraserDotRef = useRef(null)
 
-  // ── Cached 2D contexts — avoid repeated getContext on pointermove ─────────
   const paperCtxRef = useRef(null)
   const committedCtxRef = useRef(null)
   const inkCtxRef = useRef(null)
-  const predCtxRef = useRef(null)
+  const overlayCtxRef = useRef(null)
 
-  /** Logical/CSS-space bounds for createPoint — synced outside the hot path */
-  const canvasBoundsRef = useRef({ left: 0, top: 0 })
+  // Canvas position on screen (CSS px). Re-measured lazily after scroll/resize
+  // and always at the start of a stroke — never inside pointermove.
+  const boundsRef = useRef({ left: 0, top: 0, width: PAGE_WIDTH, height: PAGE_HEIGHT })
+  const boundsDirtyRef = useRef(true)
 
-  /** Prediction RAF — non-null while a frame is queued or chaining during pen stroke */
-  const predRafIdRef = useRef(null)
-  const highlightRafIdRef = useRef(null)
-
-  // ── Hot-path refs — never trigger re-renders ─────────────────────────────
+  // ── Gesture state (refs — never trigger re-renders) ──────────────────────
   const activePointerRef = useRef(null)
   const currentStrokeRef = useRef(null)
-  const lastInkPointRef = useRef(null)   // last committed point on inkCanvas
+  const eraseGestureRef = useRef(null) // stroke eraser: { before, removed }
+  const lastInkPointRef = useRef(null)
+  const lastEraserPointRef = useRef(null)
   const velocityRef = useRef(0)
   const predictedPointsRef = useRef([])
-  const lastEraserPointRef = useRef(null)
+  const overlayHasPredictionRef = useRef(false)
   const lastEraserToolRef = useRef("stroke-eraser")
-  // Maps stroke id → setTimeout timer id for pending live stroke-eraser deletions
-  const pendingEraserDeletionsRef = useRef(new Map())
+  const lastPenSeenRef = useRef(-Infinity)
 
-  // ── Eraser highlight state (ref so RAF can read, no render cost) ─────────
-  const eraserHighlightIdsRef = useRef(new Set())
-  const highlightDirtyRef = useRef(false)
+  const overlayRafRef = useRef(null)
+  const committedRafRef = useRef(null)
+  const hoverHitIdsRef = useRef(new Set())
+  // The strokes array the committed canvas currently shows. When React state
+  // catches up with something already drawn, no redraw is needed.
+  const drawnStrokesRef = useRef(null)
 
   // ── Page data ─────────────────────────────────────────────────────────────
   const initialPages = useMemo(() => [createPage(0)], [])
@@ -414,41 +225,39 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
   const currentPageIndexRef = useRef(0)
   const pageScrollPositionsRef = useRef(new Map())
 
-  // ── React UI state (minimal — only triggers re-renders when needed) ───────
+  // ── React UI state ────────────────────────────────────────────────────────
   const [pages, setPages] = useState(initialPages)
   const [currentPageIndex, setCurrentPageIndex] = useState(0)
   const [tool, setTool] = useState("pen")
   const [eraserSize, setEraserSize] = useState(DEFAULT_ERASER_SIZE)
   const [eraserPanelOpen, setEraserPanelOpen] = useState(true)
-  const [eraserPoint, setEraserPoint] = useState(null)
+  const [toolbarCollapsed, setToolbarCollapsed] = useState(false)
   const [writingSurfaceActive, setWritingSurfaceActive] = useState(false)
   const [navbarHeight, setNavbarHeight] = useState(64)
-  const [navigatorLeftOffset, setNavigatorLeftOffset] = useState(0)
-  const [navigatorMaxHeight, setNavigatorMaxHeight] = useState(640)
-  const [toolbarRightOffset, setToolbarRightOffset] = useState(16)
-  const [toolbarSticky, setToolbarSticky] = useState(false)
+
+  const toolRef = useRef(tool)
+  const eraserSizeRef = useRef(eraserSize)
 
   const currentPage = pages[currentPageIndex] || pages[0]
   const canUndo = Boolean(currentPage?.history?.length)
   const canRedo = Boolean(currentPage?.redoStack?.length)
   const floatingControlsTop = navbarHeight + lockedQuestionHeight + 8
-  const floatingControlsHeight =
-    (tool === "stroke-eraser" || tool === "pixel-eraser") && eraserPanelOpen
-      ? 220
-      : 96
 
   const canvasScale = useMemo(() => {
     if (typeof window === "undefined") return 2
     return Math.min(Math.max(window.devicePixelRatio || 2, 2), 3)
   }, [])
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Tool selection
+  // ─────────────────────────────────────────────────────────────────────────
   const pulseToolHaptic = useCallback(() => {
     navigator.vibrate?.(8)
   }, [])
 
   const selectTool = useCallback((nextTool) => {
     if (readOnly) return
-    if (nextTool === "stroke-eraser" || nextTool === "pixel-eraser") {
+    if (isEraserTool(nextTool)) {
       lastEraserToolRef.current = nextTool
       setEraserPanelOpen(true)
     }
@@ -458,11 +267,8 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
   const togglePenAndLastEraser = useCallback(() => {
     if (readOnly) return
     setTool((currentTool) => {
-      const nextTool =
-        currentTool === "pen" ? lastEraserToolRef.current : "pen"
-      if (nextTool === "stroke-eraser" || nextTool === "pixel-eraser") {
-        setEraserPanelOpen(true)
-      }
+      const nextTool = currentTool === "pen" ? lastEraserToolRef.current : "pen"
+      if (isEraserTool(nextTool)) setEraserPanelOpen(true)
       pulseToolHaptic()
       return nextTool
     })
@@ -484,20 +290,26 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
     return true
   }, [togglePenAndLastEraser])
 
-  const cancelPredAnimation = useCallback(() => {
-    if (predRafIdRef.current != null) {
-      cancelAnimationFrame(predRafIdRef.current)
-      predRafIdRef.current = null
+  // ─────────────────────────────────────────────────────────────────────────
+  // Bounds
+  // ─────────────────────────────────────────────────────────────────────────
+  const measureBounds = useCallback(() => {
+    const el = activeCanvasRef.current
+    if (!el) return boundsRef.current
+    const r = el.getBoundingClientRect()
+    if (r.width > 0 && r.height > 0) {
+      boundsRef.current = { left: r.left, top: r.top, width: r.width, height: r.height }
+      boundsDirtyRef.current = false
     }
+    return boundsRef.current
   }, [])
 
-  // ── EFFECT 1: Sync page index ref (must be declared first) ───────────────
-  useEffect(() => {
-    currentPageIndexRef.current = currentPageIndex
-  }, [currentPageIndex])
+  const getBounds = useCallback(() => {
+    return boundsDirtyRef.current ? measureBounds() : boundsRef.current
+  }, [measureBounds])
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Paper layer — drawn once, never redrawn unless page changes
+  // Drawing helpers
   // ─────────────────────────────────────────────────────────────────────────
   const drawPaperLayer = useCallback(() => {
     const ctx = paperCtxRef.current
@@ -508,199 +320,270 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
     ctx.restore()
   }, [canvasScale])
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Committed canvas — full redraw
-  // Called: page switch, undo, redo, clear, pixel-erase commit
-  // NOT called during active pen strokes
-  // ─────────────────────────────────────────────────────────────────────────
+  const currentStrokes = useCallback(
+    () => pagesRef.current[currentPageIndexRef.current]?.strokes || [],
+    []
+  )
+
+  // Full redraw of finished strokes — page switch, undo/redo, clear, erasing.
   const redrawCommitted = useCallback(() => {
+    if (committedRafRef.current != null) {
+      cancelAnimationFrame(committedRafRef.current)
+      committedRafRef.current = null
+    }
     const canvas = committedCanvasRef.current
     const ctx = committedCtxRef.current
     if (!canvas || !ctx) return
+    const strokes = currentStrokes()
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.save()
     ctx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
-    const strokes = pagesRef.current[currentPageIndexRef.current]?.strokes || []
-    strokes.forEach((s) => drawCommittedStroke(ctx, s))
-    // Stroke-eraser highlights
-    const hitIds = eraserHighlightIdsRef.current
-    if (hitIds.size) {
-      strokes.filter((s) => hitIds.has(s.id)).forEach((s) => drawEraserHighlight(ctx, s))
-    }
+    for (const s of strokes) drawStroke(ctx, s)
     ctx.restore()
-  }, [canvasScale])
+    drawnStrokesRef.current = strokes
+  }, [canvasScale, currentStrokes])
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Ink canvas — clear between strokes only
-  // ─────────────────────────────────────────────────────────────────────────
-  const clearInkCanvas = useCallback(() => {
-    const canvas = inkCanvasRef.current
-    const ctx = inkCtxRef.current
-    if (!canvas || !ctx) return
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-  }, [])
-
-  // ─────────────────────────────────────────────────────────────────────────
-  const scheduleHighlightRedraw = useCallback(() => {
-    if (highlightRafIdRef.current != null) return
-    highlightRafIdRef.current = requestAnimationFrame(() => {
-      highlightRafIdRef.current = null
-      if (highlightDirtyRef.current) {
-        redrawCommitted()
-        highlightDirtyRef.current = false
-      }
+  const scheduleCommittedRedraw = useCallback(() => {
+    if (committedRafRef.current != null) return
+    committedRafRef.current = requestAnimationFrame(() => {
+      committedRafRef.current = null
+      redrawCommitted()
     })
   }, [redrawCommitted])
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Prediction RAF — ONLY while pen stroke active
-  // Idle: zero RAF (avoids full pred clearRect every frame at 120Hz on iPad).
-  // ─────────────────────────────────────────────────────────────────────────
-  const runPredFrame = useCallback(function runPredFrame() {
-    predRafIdRef.current = null
+  const clearCanvas = useCallback((canvasRef, ctxRef) => {
+    const canvas = canvasRef.current
+    const ctx = ctxRef.current
+    if (canvas && ctx) ctx.clearRect(0, 0, canvas.width, canvas.height)
+  }, [])
 
-    const predCanvas = predCanvasRef.current
-    const predCtx = predCtxRef.current
-    if (predCanvas && predCtx) {
-      predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height)
+  // Overlay: pen prediction while writing, hover highlights for the stroke eraser.
+  const runOverlayFrame = useCallback(function runOverlayFrame() {
+    overlayRafRef.current = null
+    const canvas = overlayCanvasRef.current
+    const ctx = overlayCtxRef.current
+    if (!canvas || !ctx) return
 
+    const stroke = currentStrokeRef.current
+    if (stroke?.tool === "pen") {
       const predicted = predictedPointsRef.current
-      const stroke = currentStrokeRef.current
       const lastPt = lastInkPointRef.current
-
-      if (stroke?.tool === "pen" && predicted.length > 0 && lastPt) {
-        predCtx.save()
-        predCtx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
-        predCtx.lineCap = "round"
-        predCtx.lineJoin = "round"
-        predCtx.strokeStyle = stroke.color
-
+      // Only clear when something was drawn last frame (full clears are costly on iPad).
+      if (overlayHasPredictionRef.current) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+        overlayHasPredictionRef.current = false
+      }
+      if (predicted.length > 0 && lastPt) {
+        ctx.save()
+        ctx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
+        ctx.lineCap = "round"
+        ctx.lineJoin = "round"
+        ctx.strokeStyle = stroke.color
         let px = lastPt.x
         let py = lastPt.y
         const n = predicted.length
         for (let i = 0; i < n; i++) {
           const p = predicted[i]
-          const t = (i + 1) / (n + 1)
-          predCtx.globalAlpha = 0.22 + t * 0.28
-          predCtx.lineWidth = liveStrokeWidth(stroke.width, p.pressure, velocityRef.current) * 0.82
-          predCtx.beginPath()
-          predCtx.moveTo(px, py)
-          predCtx.lineTo(p.x, p.y)
-          predCtx.stroke()
+          ctx.globalAlpha = 0.22 + ((i + 1) / (n + 1)) * 0.28
+          ctx.lineWidth = liveStrokeWidth(stroke.width, p.pressure, velocityRef.current) * 0.82
+          ctx.beginPath()
+          ctx.moveTo(px, py)
+          ctx.lineTo(p.x, p.y)
+          ctx.stroke()
           px = p.x
           py = p.y
         }
-        predCtx.restore()
+        ctx.restore()
+        overlayHasPredictionRef.current = true
       }
+      overlayRafRef.current = requestAnimationFrame(runOverlayFrame)
+      return
     }
 
-    if (currentStrokeRef.current?.tool === "pen") {
-      predRafIdRef.current = requestAnimationFrame(runPredFrame)
+    // Hover highlight (stroke eraser, Pencil hovering or mouse/trackpad).
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    overlayHasPredictionRef.current = false
+    const ids = hoverHitIdsRef.current
+    if (!ids.size || activePointerRef.current !== null) return
+    ctx.save()
+    ctx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
+    // Drawn from the current data only, so erased strokes can never reappear here.
+    for (const s of currentStrokes()) {
+      if (ids.has(s.id)) drawEraserHighlight(ctx, s)
     }
-  }, [canvasScale])
+    ctx.restore()
+  }, [canvasScale, currentStrokes])
 
-  const schedulePredFrame = useCallback(() => {
-    if (predRafIdRef.current != null) return
-    predRafIdRef.current = requestAnimationFrame(runPredFrame)
-  }, [runPredFrame])
+  const scheduleOverlayFrame = useCallback(() => {
+    if (overlayRafRef.current != null) return
+    overlayRafRef.current = requestAnimationFrame(runOverlayFrame)
+  }, [runOverlayFrame])
+
+  const setHoverHits = useCallback((ids) => {
+    const prev = hoverHitIdsRef.current
+    const changed = ids.size !== prev.size || [...ids].some((id) => !prev.has(id))
+    if (!changed) return
+    hoverHitIdsRef.current = ids
+    scheduleOverlayFrame()
+  }, [scheduleOverlayFrame])
+
+  // Eraser cursor — positioned directly on the DOM nodes, no React render.
+  const moveEraserCursor = useCallback((point, hit = false) => {
+    const ring = eraserRingRef.current
+    const dot = eraserDotRef.current
+    if (!ring || !dot) return
+    if (!point || !isEraserTool(toolRef.current)) {
+      ring.style.display = "none"
+      dot.style.display = "none"
+      return
+    }
+    const cssPerUnit = (boundsRef.current.width || PAGE_WIDTH) / PAGE_WIDTH
+    const cx = point.x * cssPerUnit
+    const cy = point.y * cssPerUnit
+    const r = eraserSizeRef.current * cssPerUnit
+    ring.style.display = "block"
+    ring.style.width = `${r * 2}px`
+    ring.style.height = `${r * 2}px`
+    ring.style.transform = `translate3d(${cx - r}px, ${cy - r}px, 0)`
+    dot.style.display = "block"
+    dot.dataset.hit = hit ? "true" : "false"
+    dot.style.transform = `translate3d(${cx}px, ${cy}px, 0) translate(-50%, -50%)`
+  }, [])
+
+  const hideEraserCursor = useCallback(() => {
+    moveEraserCursor(null)
+    setHoverHits(new Set())
+  }, [moveEraserCursor, setHoverHits])
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Canvas sizing — resize all 5 canvases, redraw static layers
+  // Effects
   // ─────────────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    currentPageIndexRef.current = currentPageIndex
+  }, [currentPageIndex])
+
+  useEffect(() => {
+    eraserSizeRef.current = eraserSize
+  }, [eraserSize])
+
+  // Tool change: drop any hover highlight; hide the cursor when not erasing.
+  useEffect(() => {
+    toolRef.current = tool
+    hoverHitIdsRef.current = new Set()
+    if (!isEraserTool(tool)) moveEraserCursor(null)
+    if (activePointerRef.current === null) {
+      clearCanvas(overlayCanvasRef, overlayCtxRef)
+      overlayHasPredictionRef.current = false
+    }
+  }, [tool, clearCanvas, moveEraserCursor])
+
+  // Size the backing stores once (page units x canvasScale).
   useEffect(() => {
     const canvases = [
       paperCanvasRef.current,
       committedCanvasRef.current,
       inkCanvasRef.current,
-      predCanvasRef.current,
-      activeCanvasRef.current,
+      overlayCanvasRef.current,
     ]
     if (canvases.some((c) => !c)) return
-
     const w = Math.round(PAGE_WIDTH * canvasScale)
     const h = Math.round(PAGE_HEIGHT * canvasScale)
     canvases.forEach((c) => {
       c.width = w
       c.height = h
     })
-
-    paperCtxRef.current = paperCanvasRef.current.getContext("2d", {
-      alpha: true,
-      desynchronized: true,
-    })
-    committedCtxRef.current = committedCanvasRef.current.getContext("2d", {
-      alpha: true,
-      desynchronized: true,
-    })
-    inkCtxRef.current = inkCanvasRef.current.getContext("2d", {
-      alpha: true,
-      desynchronized: true,
-    })
-    predCtxRef.current = predCanvasRef.current.getContext("2d", {
-      alpha: true,
-      desynchronized: true,
-    })
-
+    const opts = { alpha: true, desynchronized: true }
+    paperCtxRef.current = paperCanvasRef.current.getContext("2d", opts)
+    committedCtxRef.current = committedCanvasRef.current.getContext("2d", opts)
+    inkCtxRef.current = inkCanvasRef.current.getContext("2d", opts)
+    overlayCtxRef.current = overlayCanvasRef.current.getContext("2d", opts)
     drawPaperLayer()
     redrawCommitted()
-  }, [canvasScale, currentPageIndex, drawPaperLayer, redrawCommitted])
+  }, [canvasScale, drawPaperLayer, redrawCommitted])
 
-  // Keep cached canvas bounds accurate without reading layout in pointer handlers.
+  // Redraw finished strokes only when the data differs from what is on screen.
+  useEffect(() => {
+    const strokes = pages[currentPageIndex]?.strokes
+    if (strokes && strokes !== drawnStrokesRef.current) redrawCommitted()
+  }, [pages, currentPageIndex, redrawCommitted])
+
+  // Mark bounds stale whenever the canvas could have moved.
   useEffect(() => {
     const el = activeCanvasRef.current
     if (!el) return
-
-    const sync = () => {
-      const r = el.getBoundingClientRect()
-      canvasBoundsRef.current = { left: r.left, top: r.top }
+    const markDirty = () => {
+      boundsDirtyRef.current = true
     }
-
-    sync()
-
-    const ro = new ResizeObserver(sync)
+    const ro = new ResizeObserver(markDirty)
     ro.observe(el)
-
-    window.addEventListener("scroll", sync, { passive: true })
-    window.addEventListener("resize", sync, { passive: true })
-
+    window.addEventListener("scroll", markDirty, { passive: true, capture: true })
+    window.addEventListener("resize", markDirty, { passive: true })
     return () => {
       ro.disconnect()
-      window.removeEventListener("scroll", sync)
-      window.removeEventListener("resize", sync)
+      window.removeEventListener("scroll", markDirty, { capture: true })
+      window.removeEventListener("resize", markDirty)
     }
   }, [])
 
-  // Safari/iPadOS scroll recognizer guard during active ink strokes.
+  useEffect(() => {
+    if (isVisible) boundsDirtyRef.current = true
+  }, [isVisible])
+
+  // Pencil + palm guard. iPadOS also sends touch events for the Pencil
+  // (touchType "stylus"); cancelling them stops Safari treating a fast stroke
+  // as a scroll, which used to fire pointercancel and lose the stroke. Wide
+  // contacts, and any touch while or just after the Pencil is in use, are
+  // palms: they must not scroll the page under the pen. Normal finger swipes
+  // still scroll.
   useEffect(() => {
     const el = activeCanvasRef.current
     if (!el) return
+    const blocked = new Set()
 
-    const prevent = (e) => {
+    const isPenOrPalm = (touch, now) => {
+      if (touch.touchType === "stylus") return true
+      if ((touch.radiusX || 0) * 2 >= PALM_MIN_DIAMETER) return true
+      if (activePointerRef.current !== null) return true
+      return now - lastPenSeenRef.current < PALM_GUARD_MS
+    }
+
+    const onTouchStart = (e) => {
+      const now = performance.now()
+      let block = false
+      for (const t of e.changedTouches) {
+        if (isPenOrPalm(t, now)) {
+          blocked.add(t.identifier)
+          block = true
+        }
+      }
+      if (block && e.cancelable) e.preventDefault()
+    }
+    const onTouchMove = (e) => {
+      if (!e.cancelable) return
       if (activePointerRef.current !== null) {
         e.preventDefault()
+        return
+      }
+      for (const t of e.changedTouches) {
+        if (blocked.has(t.identifier)) {
+          e.preventDefault()
+          return
+        }
       }
     }
-    const lockBody = (e) => {
-      if (e.pointerType === "pen") {
-        document.body.style.touchAction = "none"
-      }
-    }
-    const unlockBody = () => {
-      document.body.style.touchAction = ""
+    const onTouchEnd = (e) => {
+      for (const t of e.changedTouches) blocked.delete(t.identifier)
     }
 
-    el.addEventListener("touchstart", prevent, { passive: false })
-    el.addEventListener("touchmove", prevent, { passive: false })
-    el.addEventListener("pointerdown", lockBody)
-    window.addEventListener("pointerup", unlockBody)
-    window.addEventListener("pointercancel", unlockBody)
-
+    el.addEventListener("touchstart", onTouchStart, { passive: false })
+    el.addEventListener("touchmove", onTouchMove, { passive: false })
+    el.addEventListener("touchend", onTouchEnd)
+    el.addEventListener("touchcancel", onTouchEnd)
     return () => {
-      el.removeEventListener("touchstart", prevent)
-      el.removeEventListener("touchmove", prevent)
-      el.removeEventListener("pointerdown", lockBody)
-      window.removeEventListener("pointerup", unlockBody)
-      window.removeEventListener("pointercancel", unlockBody)
+      el.removeEventListener("touchstart", onTouchStart)
+      el.removeEventListener("touchmove", onTouchMove)
+      el.removeEventListener("touchend", onTouchEnd)
+      el.removeEventListener("touchcancel", onTouchEnd)
     }
   }, [])
 
@@ -710,149 +593,15 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
         document.querySelector("header") ||
         document.querySelector('nav[role="navigation"]') ||
         document.querySelector("[data-navbar]")
-      if (navbar) {
-        setNavbarHeight(navbar.getBoundingClientRect().height)
-      }
+      if (navbar) setNavbarHeight(navbar.getBoundingClientRect().height)
     })
     return () => cancelAnimationFrame(frameId)
   }, [])
-
-  useEffect(() => {
-    const wrapper = canvasWrapperRef.current
-    if (!wrapper) return
-
-    const updateControlOffsets = () => {
-      const rect = wrapper.getBoundingClientRect()
-      if (rect.width === 0 && rect.height === 0) return
-      setToolbarRightOffset(window.innerWidth - rect.right + 16)
-
-      const navigatorColumn = navigatorColumnRef.current
-      if (navigatorColumn) {
-        const navRect = navigatorColumn.getBoundingClientRect()
-        setNavigatorLeftOffset(navRect.left)
-        setNavigatorMaxHeight(Math.max(96, Math.floor(rect.bottom - navRect.top)))
-      }
-
-      if (window.innerWidth < 768) {
-        setToolbarSticky(false)
-      }
-    }
-
-    updateControlOffsets()
-
-    const ro = new ResizeObserver(updateControlOffsets)
-    ro.observe(wrapper)
-    if (navigatorColumnRef.current) ro.observe(navigatorColumnRef.current)
-    window.addEventListener("resize", updateControlOffsets, { passive: true })
-
-    return () => {
-      ro.disconnect()
-      window.removeEventListener("resize", updateControlOffsets)
-    }
-  }, [])
-
-  useEffect(() => {
-    const checkSticky = () => {
-      const wrapper = canvasWrapperRef.current
-      if (!wrapper) return
-      if (window.innerWidth < 768) {
-        setToolbarSticky(false)
-        return
-      }
-      const rect = wrapper.getBoundingClientRect()
-      if (rect.width === 0 && rect.height === 0) return
-      const naturalTop = rect.top + 16
-      const pastTopBarrier = naturalTop < floatingControlsTop
-      const beforeBottomBarrier =
-        rect.bottom > floatingControlsTop + floatingControlsHeight
-      const nextSticky = pastTopBarrier && beforeBottomBarrier
-      setToolbarSticky(nextSticky)
-
-      const navigatorColumn = navigatorColumnRef.current
-      const navTop = nextSticky
-        ? floatingControlsTop
-        : navigatorColumn?.getBoundingClientRect().top ?? rect.top
-      setNavigatorMaxHeight(Math.max(96, Math.floor(rect.bottom - navTop)))
-    }
-
-    checkSticky()
-
-    window.addEventListener("scroll", checkSticky, { passive: true })
-    return () => window.removeEventListener("scroll", checkSticky)
-  }, [floatingControlsHeight, floatingControlsTop])
-
-  useEffect(() => {
-    if (!isVisible) return undefined
-    const frameId = requestAnimationFrame(() => {
-      const wrapper = canvasWrapperRef.current
-      if (!wrapper) return
-      const rect = wrapper.getBoundingClientRect()
-      if (rect.width === 0 && rect.height === 0) return
-
-      setToolbarRightOffset(window.innerWidth - rect.right + 16)
-      const navigatorColumn = navigatorColumnRef.current
-      if (navigatorColumn) {
-        const navRect = navigatorColumn.getBoundingClientRect()
-        setNavigatorLeftOffset(navRect.left)
-        setNavigatorMaxHeight(Math.max(96, Math.floor(rect.bottom - navRect.top)))
-      }
-      if (window.innerWidth < 768) {
-        setToolbarSticky(false)
-      } else {
-        const naturalTop = rect.top + 16
-        const pastTopBarrier = naturalTop < floatingControlsTop
-        const beforeBottomBarrier =
-          rect.bottom > floatingControlsTop + floatingControlsHeight
-        const nextSticky = pastTopBarrier && beforeBottomBarrier
-        setToolbarSticky(nextSticky)
-        const navigatorColumn = navigatorColumnRef.current
-        const navTop = nextSticky
-          ? floatingControlsTop
-          : navigatorColumn?.getBoundingClientRect().top ?? rect.top
-        setNavigatorMaxHeight(Math.max(96, Math.floor(rect.bottom - navTop)))
-      }
-
-      const activeCanvas = activeCanvasRef.current
-      if (activeCanvas) {
-        const canvasRect = activeCanvas.getBoundingClientRect()
-        canvasBoundsRef.current = { left: canvasRect.left, top: canvasRect.top }
-      }
-    })
-    return () => cancelAnimationFrame(frameId)
-  }, [floatingControlsHeight, floatingControlsTop, isVisible])
 
   useEffect(() => () => {
-    cancelPredAnimation()
-    if (highlightRafIdRef.current != null) {
-      cancelAnimationFrame(highlightRafIdRef.current)
-      highlightRafIdRef.current = null
-    }
-    const pending = pendingEraserDeletionsRef.current
-    for (const timerId of pending.values()) clearTimeout(timerId)
-    pending.clear()
-  }, [cancelPredAnimation])
-
-  // Redraw committed when page data changes
-  useEffect(() => {
-    redrawCommitted()
-  }, [pages, currentPageIndex, redrawCommitted])
-
-  // Clear eraser state when switching away from eraser tools
-  useEffect(() => {
-    if (tool !== "stroke-eraser" && tool !== "pixel-eraser") {
-      const pending = pendingEraserDeletionsRef.current
-      for (const timerId of pending.values()) clearTimeout(timerId)
-      pending.clear()
-
-      const hadHighlight = eraserHighlightIdsRef.current.size > 0
-      eraserHighlightIdsRef.current = new Set()
-      queueMicrotask(() => setEraserPoint(null))
-      if (hadHighlight) {
-        highlightDirtyRef.current = true
-        scheduleHighlightRedraw()
-      }
-    }
-  }, [tool, scheduleHighlightRedraw])
+    if (overlayRafRef.current != null) cancelAnimationFrame(overlayRafRef.current)
+    if (committedRafRef.current != null) cancelAnimationFrame(committedRafRef.current)
+  }, [])
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -890,135 +639,55 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
     commitPages(next)
   }
 
-  function getPageScrollOffset() {
-    const wrapper = canvasWrapperRef.current
-    if (!wrapper || typeof window === "undefined") return 0
-    const wrapperTop = window.scrollY + wrapper.getBoundingClientRect().top
-    return Math.max(0, window.scrollY - wrapperTop)
+  /** Change the current page's strokes without a React render (mid-gesture). */
+  function setStrokesQuietly(strokes) {
+    pagesRef.current = pagesRef.current.map((page, i) =>
+      i === currentPageIndexRef.current ? { ...page, strokes } : page
+    )
+  }
+
+  function pageTopInDocument() {
+    const page = activeCanvasRef.current?.parentElement
+    if (!page) return null
+    return window.scrollY + page.getBoundingClientRect().top
   }
 
   function saveCurrentPageScrollPosition() {
+    const top = pageTopInDocument()
     pageScrollPositionsRef.current.set(
       currentPageIndexRef.current,
-      getPageScrollOffset()
+      top == null ? 0 : Math.max(0, window.scrollY - top)
     )
   }
 
   function restorePageScrollPosition(pageIndex) {
     const offset = pageScrollPositionsRef.current.get(pageIndex) || 0
     requestAnimationFrame(() => {
-      const wrapper = canvasWrapperRef.current
-      if (!wrapper) return
-      const wrapperTop = window.scrollY + wrapper.getBoundingClientRect().top
-      window.scrollTo({ top: wrapperTop + offset, behavior: "auto" })
+      const top = pageTopInDocument()
+      if (top == null) return
+      window.scrollTo({ top: top + offset, behavior: "auto" })
     })
+  }
+
+  function resetLiveLayers() {
+    clearCanvas(inkCanvasRef, inkCtxRef)
+    clearCanvas(overlayCanvasRef, overlayCtxRef)
+    overlayHasPredictionRef.current = false
+    hoverHitIdsRef.current = new Set()
   }
 
   function selectPage(pageIndex) {
     if (readOnly || pageIndex === currentPageIndexRef.current) return
+    if (activePointerRef.current !== null) return
     saveCurrentPageScrollPosition()
     currentPageIndexRef.current = pageIndex
+    resetLiveLayers()
     setCurrentPageIndex(pageIndex)
     restorePageScrollPosition(pageIndex)
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Eraser cursor helpers
-  // ─────────────────────────────────────────────────────────────────────────
-  function commitLiveErasure(strokeId) {
-    pendingEraserDeletionsRef.current.delete(strokeId)
-    eraserHighlightIdsRef.current.delete(strokeId)
-
-    updateCurrentPage((page) => {
-      const target = page.strokes.find((s) => s.id === strokeId)
-      if (!target) return page
-      return {
-        ...page,
-        strokes: page.strokes.filter((s) => s.id !== strokeId),
-        history: [
-          ...(page.history || []),
-          { type: "erase", strokes: [target] },
-        ],
-        redoStack: [],
-      }
-    })
-
-    highlightDirtyRef.current = true
-    scheduleHighlightRedraw()
-  }
-
-  function updateEraserCursor(event) {
-    if (
-      (tool !== "stroke-eraser" && tool !== "pixel-eraser") ||
-      !activeCanvasRef.current
-    )
-      return
-    const point = createPoint(event, canvasBoundsRef.current)
-
-    if (tool === "stroke-eraser") {
-      const strokes =
-        pagesRef.current[currentPageIndexRef.current]?.strokes || []
-      const hitIds = new Set(
-        strokes
-          .filter(
-            (s) =>
-              s.tool !== "pixel-eraser" && strokeNearPoint(s, point, eraserSize)
-          )
-          .map((s) => s.id)
-      )
-      // Only redraw if hit set changed — avoids thrashing on hover
-      const prev = eraserHighlightIdsRef.current
-      const changed =
-        hitIds.size !== prev.size ||
-        [...hitIds].some((id) => !prev.has(id))
-      if (changed) {
-        eraserHighlightIdsRef.current = hitIds
-        highlightDirtyRef.current = true
-        scheduleHighlightRedraw()
-      }
-
-      const pending = pendingEraserDeletionsRef.current
-
-      for (const [id, timerId] of pending) {
-        if (!hitIds.has(id)) {
-          clearTimeout(timerId)
-          pending.delete(id)
-        }
-      }
-
-      if (activePointerRef.current !== null) {
-        for (const id of hitIds) {
-          if (!pending.has(id)) {
-            const timerId = setTimeout(() => {
-              if (activePointerRef.current !== null) {
-                commitLiveErasure(id)
-              } else {
-                pending.delete(id)
-              }
-            }, 0)
-            pending.set(id, timerId)
-          }
-        }
-      }
-      setEraserPoint({ ...point, hitCount: hitIds.size })
-    } else {
-      // pixel eraser — just cursor position, no highlight
-      setEraserPoint({ ...point, hitCount: 0 })
-    }
-  }
-
-  function clearEraserCursor() {
-    const pending = pendingEraserDeletionsRef.current
-    for (const timerId of pending.values()) clearTimeout(timerId)
-    pending.clear()
-
-    const prev = eraserHighlightIdsRef.current
-    eraserHighlightIdsRef.current = new Set()
-    setEraserPoint(null)
-    if (prev.size > 0) {
-      highlightDirtyRef.current = true
-      scheduleHighlightRedraw()
-    }
+  function noteInput(event) {
+    if (event.pointerType === "pen") lastPenSeenRef.current = performance.now()
   }
 
   function stopDefault(e) {
@@ -1031,45 +700,75 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
   }
 
   // ─────────────────────────────────────────────────────────────────────────
-  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  // POINTER HANDLERS — absolute hot path
-  // Rule: zero canvas work inside handlers except O(1) operations.
-  //       No clears, no loops, no redraws.
-  // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  // Stroke eraser
   // ─────────────────────────────────────────────────────────────────────────
+  function hoverHitsAt(point) {
+    const radius = eraserSizeRef.current
+    const ids = new Set()
+    for (const s of currentStrokes()) {
+      if (s.tool !== "pixel-eraser" && strokeHitBySegment(s, point, point, radius)) {
+        ids.add(s.id)
+      }
+    }
+    return ids
+  }
 
+  /** Delete every stroke the eraser touched while moving from a to b. */
+  function strokeEraseAlong(a, b) {
+    const gesture = eraseGestureRef.current
+    if (!gesture) return
+    const radius = eraserSizeRef.current
+    const strokes = currentStrokes()
+    const hit = new Set()
+    for (const s of strokes) {
+      if (s.tool !== "pixel-eraser" && strokeHitBySegment(s, a, b, radius)) hit.add(s)
+    }
+    if (!hit.size) return
+    gesture.removed.push(...hit)
+    setStrokesQuietly(strokes.filter((s) => !hit.has(s)))
+    scheduleCommittedRedraw()
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Pointer handlers
+  // ─────────────────────────────────────────────────────────────────────────
   function startStroke(event) {
-    if (readOnly) return
-    if (!activeCanvasRef.current) return
+    if (readOnly || !activeCanvasRef.current) return
+    noteInput(event)
     if (handlePenAuxToolToggle(event)) return
-    // Reject finger/touch input — only pen and mouse create ink.
+    // Fingers scroll and palms are ignored — only pen and mouse/trackpad write.
     if (event.pointerType === "touch") return
-    // Palm rejection — wide touch contacts are palms
-    if (event.pointerType === "touch" && event.width > 45) return
     event.preventDefault()
 
-    updateEraserCursor(event)
-    activePointerRef.current = event.pointerId
-    activeCanvasRef.current.setPointerCapture(event.pointerId)
-
-    velocityRef.current = 0
-    predictedPointsRef.current = []
-    lastEraserPointRef.current = null
-
-    const point = createPoint(event, canvasBoundsRef.current)
-    lastInkPointRef.current = point
-
-    currentStrokeRef.current = {
-      id: crypto.randomUUID(),
-      tool,
-      color: PEN_COLOR,
-      width: tool === "pen" ? PEN_WIDTH : eraserSize * 2,
-      points: [point],
-      _outline: null,
+    // A pen-down while another gesture is still open means its "up" was lost:
+    // finish that gesture properly instead of leaving the canvas stuck.
+    if (activePointerRef.current !== null) {
+      finishGesture(activePointerRef.current, false)
     }
 
-    if (tool === "pen") {
-      // Seed dot so single taps register — configure ink ctx once per stroke (hot path avoids save/restore)
+    const bounds = measureBounds()
+    try {
+      activeCanvasRef.current.setPointerCapture(event.pointerId)
+    } catch {
+      // Pointer already gone — nothing to capture.
+    }
+    activePointerRef.current = event.pointerId
+    velocityRef.current = 0
+    predictedPointsRef.current = []
+
+    const activeTool = toolRef.current
+    const point = createPoint(event, bounds)
+    lastInkPointRef.current = point
+    lastEraserPointRef.current = point
+    currentStrokeRef.current = {
+      id: createId(),
+      tool: activeTool,
+      color: PEN_COLOR,
+      width: activeTool === "pen" ? PEN_WIDTH : eraserSizeRef.current * 2,
+      points: [point],
+    }
+
+    if (activeTool === "pen") {
       const ink = inkCtxRef.current
       if (ink) {
         ink.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
@@ -1081,363 +780,318 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
         ink.lineCap = "round"
         ink.lineJoin = "round"
       }
-      schedulePredFrame()
-    } else if (tool === "pixel-eraser") {
-      // Initial erase circle — immediate visual on committedCanvas
-      lastEraserPointRef.current = point
+      scheduleOverlayFrame()
+      return
+    }
+
+    // Erasers: the hover highlight goes away while pressing.
+    hoverHitIdsRef.current = new Set()
+    scheduleOverlayFrame()
+    moveEraserCursor(point)
+
+    if (activeTool === "pixel-eraser") {
       const ctx = committedCtxRef.current
       if (ctx) {
         ctx.save()
         ctx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
         ctx.globalCompositeOperation = "destination-out"
         ctx.beginPath()
-        ctx.arc(point.x, point.y, eraserSize, 0, Math.PI * 2)
+        ctx.arc(point.x, point.y, eraserSizeRef.current, 0, Math.PI * 2)
         ctx.fillStyle = "rgba(0,0,0,1)"
         ctx.fill()
         ctx.restore()
       }
+    } else if (activeTool === "stroke-eraser") {
+      eraseGestureRef.current = { before: currentStrokes(), removed: [] }
+      strokeEraseAlong(point, point)
     }
-    // stroke-eraser: no drawing at all — only highlights existing strokes
   }
 
   function extendStroke(event) {
     if (readOnly) return
-    // Belt-and-suspenders: ignore touch events that leaked through.
-    if (event.pointerType === "touch" && activePointerRef.current !== event.pointerId) return
+    noteInput(event)
+    if (event.pointerType === "touch") return
 
-    // Always update cursor (even without active stroke)
-    updateEraserCursor(event)
-
-    if (
-      activePointerRef.current !== event.pointerId ||
-      !currentStrokeRef.current
-    )
+    const stroke = currentStrokeRef.current
+    if (activePointerRef.current === null || !stroke) {
+      // Hover (Pencil hover or mouse): eraser cursor + highlight only.
+      if (!isEraserTool(toolRef.current)) return
+      const point = createPoint(event, getBounds())
+      if (toolRef.current === "stroke-eraser") {
+        const ids = hoverHitsAt(point)
+        setHoverHits(ids)
+        moveEraserCursor(point, ids.size > 0)
+      } else {
+        moveEraserCursor(point)
+      }
       return
+    }
+    if (activePointerRef.current !== event.pointerId) return
     event.preventDefault()
 
-    const bounds = canvasBoundsRef.current
-    // getCoalescedEvents captures sub-frame stylus samples
-    const coalesced = event.getCoalescedEvents?.() || [event]
-    const predicted = event.getPredictedEvents?.() || []
-    const pts = currentStrokeRef.current.points
-    const currentTool = currentStrokeRef.current.tool
+    const bounds = boundsRef.current
+    const coalesced = event.getCoalescedEvents?.() || []
+    const samples = coalesced.length ? coalesced : [event]
+    const pts = stroke.points
+    let lastPoint = null
 
-    for (const e of coalesced) {
+    for (const e of samples) {
       const p = createPoint(e, bounds)
       if (!shouldAddPoint(p, pts[pts.length - 1], velocityRef)) continue
       pts.push(p)
+      lastPoint = p
 
-      if (currentTool === "pen") {
-        // ════════════════════════════════════════════════════════════════
-        // THE CORE FAST PATH: draw ONE segment (O(1), no clear, no redraw)
-        // ════════════════════════════════════════════════════════════════
+      if (stroke.tool === "pen") {
+        // Draw ONE segment — O(1) per sample, no clears, no redraws.
         const prev = lastInkPointRef.current
-        if (prev) {
-          const ink = inkCtxRef.current
-          if (ink) {
-            ink.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
-            ink.lineWidth = liveStrokeWidth(PEN_WIDTH, p.pressure, velocityRef.current)
-            ink.beginPath()
-            ink.moveTo(prev.x, prev.y)
-            ink.lineTo(p.x, p.y)
-            ink.stroke()
-          }
+        const ink = inkCtxRef.current
+        if (prev && ink) {
+          ink.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
+          ink.lineWidth = liveStrokeWidth(PEN_WIDTH, p.pressure, velocityRef.current)
+          ink.beginPath()
+          ink.moveTo(prev.x, prev.y)
+          ink.lineTo(p.x, p.y)
+          ink.stroke()
         }
         lastInkPointRef.current = p
-
-      } else if (currentTool === "pixel-eraser") {
-        // Immediate destructive erase — applied directly to committedCanvas
+      } else if (stroke.tool === "pixel-eraser") {
+        // Rub out the ink immediately; the data is split on lift.
         const ctx = committedCtxRef.current
-        if (ctx && lastEraserPointRef.current) {
+        const prev = lastEraserPointRef.current
+        if (ctx && prev) {
           ctx.save()
           ctx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
           ctx.globalCompositeOperation = "destination-out"
           ctx.lineCap = "round"
           ctx.lineJoin = "round"
-          ctx.lineWidth = eraserSize * 2
+          ctx.lineWidth = eraserSizeRef.current * 2
           ctx.strokeStyle = "rgba(0,0,0,1)"
           ctx.beginPath()
-          ctx.moveTo(lastEraserPointRef.current.x, lastEraserPointRef.current.y)
+          ctx.moveTo(prev.x, prev.y)
           ctx.lineTo(p.x, p.y)
           ctx.stroke()
           ctx.restore()
         }
         lastEraserPointRef.current = p
-
+      } else if (stroke.tool === "stroke-eraser") {
+        strokeEraseAlong(lastEraserPointRef.current || p, p)
+        lastEraserPointRef.current = p
       }
-      // stroke-eraser: nothing drawn — updateEraserCursor() above handles it
     }
 
-    // Predictions — stored for RAF to render on predCanvas this frame
-    if (currentTool === "pen") {
-      predictedPointsRef.current = predicted
-        .map((e) => createPoint(e, bounds))
-        .filter((p, i, arr) => {
-          if (i === 0) return true
-          const prev = arr[i - 1]
-          return Math.hypot(p.x - prev.x, p.y - prev.y) > 0.5
-        })
+    if (stroke.tool === "pen") {
+      const predicted = event.getPredictedEvents?.() || []
+      predictedPointsRef.current = predicted.slice(0, 3).map((e) => createPoint(e, bounds))
+    } else if (lastPoint) {
+      moveEraserCursor(lastPoint)
     }
   }
 
   function finishStroke(event) {
     if (readOnly) return
-    if (
-      activePointerRef.current !== event.pointerId ||
-      !currentStrokeRef.current
-    )
-      return
-    event.preventDefault()
+    noteInput(event)
+    if (activePointerRef.current !== event.pointerId) return
+    if (event.cancelable) event.preventDefault()
+    finishGesture(event.pointerId, event.type === "pointercancel")
+  }
 
-    const completedStroke = { ...currentStrokeRef.current }
-    const isCancelled = event.type === "pointercancel"
+  function finishGesture(pointerId, isCancelled) {
+    const completedStroke = currentStrokeRef.current
+    const eraseGesture = eraseGestureRef.current
 
-    // Reset all hot-path refs
     activePointerRef.current = null
     currentStrokeRef.current = null
+    eraseGestureRef.current = null
     predictedPointsRef.current = []
     lastInkPointRef.current = null
     lastEraserPointRef.current = null
-
-    cancelPredAnimation()
-
-    // Clear prediction canvas immediately
-    const predCanvas = predCanvasRef.current
-    const predCtx = predCtxRef.current
-    if (predCtx && predCanvas)
-      predCtx.clearRect(0, 0, predCanvas.width, predCanvas.height)
-
-    // Discard tiny cancelled strokes caused by palm rejection/pointercancel.
-    if (isCancelled && completedStroke.points.length < 4) {
-      clearInkCanvas()
-      return
+    try {
+      if (activeCanvasRef.current?.hasPointerCapture?.(pointerId)) {
+        activeCanvasRef.current.releasePointerCapture(pointerId)
+      }
+    } catch {
+      // Already released.
     }
 
-    // ── STROKE ERASER ──────────────────────────────────────────────────────
+    if (overlayRafRef.current != null) {
+      cancelAnimationFrame(overlayRafRef.current)
+      overlayRafRef.current = null
+    }
+    clearCanvas(overlayCanvasRef, overlayCtxRef)
+    overlayHasPredictionRef.current = false
+
+    if (!completedStroke) return
+
+    // ── STROKE ERASER: strokes were already removed live; record one undo step.
     if (completedStroke.tool === "stroke-eraser") {
-      const pending = pendingEraserDeletionsRef.current
-      for (const timerId of pending.values()) clearTimeout(timerId)
-      pending.clear()
-
-      const eraserPath = completedStroke.points
-      const radius = Math.max(eraserSize, 1)
-
-      updateCurrentPage((page) => {
-        const removed = page.strokes.filter(
-          (s) =>
-            s.tool !== "pixel-eraser" &&
-            strokeIntersectsPath(s, eraserPath, radius)
-        )
-        if (!removed.length) return page
-        const removedIds = new Set(removed.map((s) => s.id))
-        return {
+      if (eraseGesture?.removed.length) {
+        const after = currentStrokes()
+        const { before, removed } = eraseGesture
+        updateCurrentPage((page) => ({
           ...page,
-          strokes: page.strokes.filter((s) => !removedIds.has(s.id)),
-          history: [
-            ...(page.history || []),
-            { type: "erase", strokes: removed },
-          ],
+          strokes: after,
+          history: [...(page.history || []), { type: "erase", strokes: removed, before, after }],
           redoStack: [],
-        }
-      })
-      eraserHighlightIdsRef.current = new Set()
-      highlightDirtyRef.current = true
-      scheduleHighlightRedraw()
+        }))
+      }
       return
     }
 
-    // ── PIXEL ERASER ───────────────────────────────────────────────────────
+    // ── PIXEL ERASER: split the strokes the eraser passed over.
     if (completedStroke.tool === "pixel-eraser") {
-      const eraserPoints = completedStroke.points
-      const eraserRadius = eraserSize
-
-      updateCurrentPage((page) => {
-        let nextStrokes = []
-        let changed = false
-        for (const s of page.strokes) {
-          if (s.tool === "pixel-eraser") {
-            nextStrokes.push(s)
-            continue
-          }
-          const split = splitStrokeByEraser(s, eraserPoints, eraserRadius)
-          if (split === null) {
-            nextStrokes.push(s)
-          } else if (split.length === 0) {
-            changed = true // fully erased, drop it
-          } else {
-            nextStrokes = [...nextStrokes, ...split]
-            changed = true
-          }
+      const path = completedStroke.points
+      const radius = completedStroke.width / 2
+      const before = currentStrokes()
+      let changed = false
+      const after = []
+      for (const s of before) {
+        const pieces = splitStrokeByEraserPath(s, path, radius)
+        if (pieces === null) {
+          after.push(s)
+        } else {
+          changed = true
+          after.push(...pieces)
         }
-        if (!changed) return page
-        return {
+      }
+      if (changed) {
+        updateCurrentPage((page) => ({
           ...page,
-          strokes: nextStrokes,
-          history: [
-            ...(page.history || []),
-            {
-              type: "pixel-erase",
-              eraserPoints,
-              eraserRadius,
-              prevStrokes: page.strokes,
-            },
-          ],
+          strokes: after,
+          history: [...(page.history || []), { type: "pixel-erase", before, after }],
           redoStack: [],
-        }
-      })
-
-      // Visual is already correct (we applied destination-out live to committedCanvas).
-      // Redraw from data on the next tick to reconcile — invisible because it matches.
-      // This also ensures stroke-eraser split awareness is correct after the erase.
-      setTimeout(redrawCommitted, 0)
+        }))
+      }
+      // Replace the live rubbed-out pixels with a clean render of the data.
+      redrawCommitted()
       return
     }
 
-    // ── PEN ────────────────────────────────────────────────────────────────
-    // 1. Clear the raw inkCanvas — the temporary stroke disappears
-    clearInkCanvas()
+    // ── PEN ──────────────────────────────────────────────────────────────
+    clearCanvas(inkCanvasRef, inkCtxRef)
+    // A cancelled single tap is noise (e.g. a palm). Anything longer is real
+    // writing and is kept even if the system cancelled the pointer.
+    if (isCancelled && completedStroke.points.length < 2) return
 
-    // 2. Smooth + build perfect-freehand outline (synchronous)
-    const smoothed = chaikinSmooth(completedStroke.points, 2)
     const finalStroke = {
       ...completedStroke,
-      points: smoothed,
-      _outline: null,
+      points: chaikinSmooth(completedStroke.points, 2),
     }
-    getOrBuildOutline(finalStroke) // builds and caches
-
-    // 3. Blit directly to committedCanvas — same JS task, zero-flicker swap
-    //    At this point: inkCanvas is clear, committedCanvas gets the final stroke.
-    //    There is no intermediate frame where neither is drawn.
-    const ctx = committedCanvasRef.current?.getContext("2d")
+    const ctx = committedCtxRef.current
     if (ctx) {
       ctx.save()
       ctx.setTransform(canvasScale, 0, 0, canvasScale, 0, 0)
-      drawCommittedStroke(ctx, finalStroke)
+      drawStroke(ctx, finalStroke)
       ctx.restore()
     }
 
-    // 4. Update React state — triggers re-render but canvas already looks correct
+    const strokes = [...currentStrokes(), finalStroke]
+    // Already on screen — stop the redraw effect repainting the whole page.
+    drawnStrokesRef.current = strokes
     updateCurrentPage((page) => ({
       ...page,
-      strokes: [...page.strokes, finalStroke],
-      history: [
-        ...(page.history || []),
-        { type: "add", stroke: finalStroke },
-      ],
+      strokes,
+      history: [...(page.history || []), { type: "add", stroke: finalStroke }],
       redoStack: [],
     }))
+  }
+
+  function handleLostPointerCapture(event) {
+    if (activePointerRef.current === event.pointerId) {
+      finishGesture(event.pointerId, false)
+    }
+  }
+
+  function handlePointerLeave(event) {
+    if (event.pointerType === "touch") return
+    if (activePointerRef.current === null) hideEraserCursor()
   }
 
   // ─────────────────────────────────────────────────────────────────────────
   // Undo / Redo / Clear
   // ─────────────────────────────────────────────────────────────────────────
   function undo() {
-    if (readOnly) return
+    if (readOnly || activePointerRef.current !== null) return
     updateCurrentPage((page) => {
       const history = page.history || []
       if (!history.length) return page
       const action = history[history.length - 1]
-      let next
+      let strokes = page.strokes
       if (action.type === "add") {
-        next = {
-          ...page,
-          strokes: page.strokes.filter((s) => s.id !== action.stroke.id),
-        }
+        strokes = page.strokes.filter((s) => s.id !== action.stroke.id)
+      } else if (action.before) {
+        // Exact previous state — keeps the original drawing order.
+        strokes = action.before
       } else if (action.type === "erase") {
-        next = { ...page, strokes: [...page.strokes, ...action.strokes] }
-      } else if (action.type === "pixel-erase") {
-        next = { ...page, strokes: action.prevStrokes }
-      } else {
-        next = page
+        strokes = [...page.strokes, ...action.strokes]
       }
       return {
-        ...next,
+        ...page,
+        strokes,
         history: history.slice(0, -1),
         redoStack: [action, ...(page.redoStack || [])],
       }
     })
-    highlightDirtyRef.current = true
-    scheduleHighlightRedraw()
   }
 
   function redo() {
-    if (readOnly) return
+    if (readOnly || activePointerRef.current !== null) return
     updateCurrentPage((page) => {
       if (!page.redoStack?.length) return page
       const [action, ...redoStack] = page.redoStack
-      let next
+      let strokes = page.strokes
       if (action.type === "add") {
-        next = { ...page, strokes: [...page.strokes, action.stroke] }
+        strokes = [...page.strokes, action.stroke]
+      } else if (action.after) {
+        strokes = action.after
       } else if (action.type === "erase") {
         const ids = new Set(action.strokes.map((x) => x.id))
-        next = {
-          ...page,
-          strokes: page.strokes.filter((s) => !ids.has(s.id)),
-        }
-      } else if (action.type === "pixel-erase") {
-        let nextStrokes = []
-        for (const s of action.prevStrokes) {
-          if (s.tool === "pixel-eraser") {
-            nextStrokes.push(s)
-            continue
-          }
-          const split = splitStrokeByEraser(
-            s,
-            action.eraserPoints,
-            action.eraserRadius
-          )
-          if (split === null) nextStrokes.push(s)
-          else if (split.length > 0)
-            nextStrokes = [...nextStrokes, ...split]
-        }
-        next = { ...page, strokes: nextStrokes }
-      } else {
-        next = page
+        strokes = page.strokes.filter((s) => !ids.has(s.id))
       }
       return {
-        ...next,
+        ...page,
+        strokes,
         history: [...(page.history || []), action],
         redoStack,
       }
     })
-    highlightDirtyRef.current = true
-    scheduleHighlightRedraw()
   }
 
   function clearPage() {
-    if (readOnly) return
-    updateCurrentPage((page) => ({
-      ...page,
-      strokes: [],
-      history: page.strokes.length
-        ? [
-            ...(page.history || []),
-            { type: "erase", strokes: page.strokes },
-          ]
-        : page.history || [],
-      redoStack: [],
-    }))
-    clearInkCanvas()
+    if (readOnly || activePointerRef.current !== null) return
+    updateCurrentPage((page) =>
+      page.strokes.length
+        ? {
+            ...page,
+            strokes: [],
+            history: [
+              ...(page.history || []),
+              { type: "erase", strokes: page.strokes, before: page.strokes, after: [] },
+            ],
+            redoStack: [],
+          }
+        : page
+    )
+    resetLiveLayers()
   }
 
   // ─────────────────────────────────────────────────────────────────────────
   // Page management
   // ─────────────────────────────────────────────────────────────────────────
   function addPage() {
-    if (readOnly) return
+    if (readOnly || activePointerRef.current !== null) return
     saveCurrentPageScrollPosition()
     const next = [...pagesRef.current, createPage(pagesRef.current.length)]
     const nextIndex = next.length - 1
     pageScrollPositionsRef.current.set(nextIndex, 0)
     commitPages(next)
     currentPageIndexRef.current = nextIndex
+    resetLiveLayers()
     setCurrentPageIndex(nextIndex)
     restorePageScrollPosition(nextIndex)
   }
 
   function deletePage(pageIndex) {
-    if (readOnly) return
+    if (readOnly || activePointerRef.current !== null) return
     if (pagesRef.current.length <= 1) return
     saveCurrentPageScrollPosition()
     const next = pagesRef.current
@@ -1457,6 +1111,7 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
       return Math.min(i, next.length - 1)
     })()
     currentPageIndexRef.current = nextIndex
+    resetLiveLayers()
     setCurrentPageIndex(nextIndex)
     restorePageScrollPosition(nextIndex)
   }
@@ -1484,59 +1139,60 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
   // Render
   // ─────────────────────────────────────────────────────────────────────────
   return (
-    <div
-      ref={handwritingShellRef}
-      className="overflow-hidden rounded-[6px] border border-white/[0.06] bg-[#120f0d]"
-    >
+    // overflow-clip (not overflow-hidden) keeps the rounded corners while still
+    // letting the toolbar and page list use position: sticky.
+    <div className="overflow-clip rounded-[6px] border border-white/[0.06] bg-[#120f0d]">
       <div className="flex min-h-[640px] flex-col md:flex-row">
-        <div ref={navigatorColumnRef} className="shrink-0 md:w-28">
+        <div className="shrink-0 md:w-28">
           <PageNavigator
             currentPageIndex={currentPageIndex}
-            leftOffset={navigatorLeftOffset}
-            maxHeight={navigatorMaxHeight}
             onAddPage={addPage}
             onDeletePage={deletePage}
             onSelectPage={selectPage}
             pages={pages}
             readOnly={readOnly}
-            sticky={toolbarSticky}
-            topOffset={floatingControlsTop}
+            stickyTop={floatingControlsTop}
           />
         </div>
         <div
-          ref={canvasWrapperRef}
           className="relative flex min-w-0 flex-1 justify-center bg-[#100d0b] p-4 outline-none select-none [-webkit-touch-callout:none] [-webkit-user-drag:none] [-webkit-user-select:none] md:p-6"
           onContextMenu={handleCanvasContextMenu}
           onDragStart={stopDefault}
-          onPointerEnter={() => {
-            setWritingSurfaceActive(true)
+          onPointerEnter={(event) => {
+            if (event.pointerType !== "touch") setWritingSurfaceActive(true)
           }}
-          onPointerLeave={() => {
+          onPointerLeave={(event) => {
+            if (event.pointerType === "touch") return
             setWritingSurfaceActive(false)
-            clearEraserCursor()
+            handlePointerLeave(event)
           }}
           onSelect={stopDefault}
           onSelectCapture={stopDefault}
         >
-          <PencilToolbar
-            activeTool={tool}
-            canRedo={canRedo}
-            canUndo={canUndo}
-            eraserPanelOpen={eraserPanelOpen}
-            eraserSize={eraserSize}
-            lockedQuestionHeight={lockedQuestionHeight}
-            navbarHeight={navbarHeight}
-            onClear={clearPage}
-            onEraserSizeChange={readOnly ? () => {} : setEraserSize}
-            onRedo={redo}
-            onToggleEraserPanel={readOnly ? () => {} : () => setEraserPanelOpen((value) => !value)}
-            onToggleQuestionLock={onToggleQuestionLock}
-            onToolChange={selectTool}
-            onUndo={undo}
-            questionLocked={questionLocked}
-            rightOffset={toolbarRightOffset}
-            sticky={toolbarSticky}
-          />
+          {/* Toolbar rail spans the canvas column; the toolbar inside sticks
+              below the header while any part of the canvas is on screen. */}
+          <div className="pointer-events-none absolute inset-y-4 right-4 z-30 md:inset-y-6 md:right-6">
+            <div className="pointer-events-auto sticky" style={{ top: `${floatingControlsTop}px` }}>
+              <PencilToolbar
+                activeTool={tool}
+                canRedo={canRedo}
+                canUndo={canUndo}
+                collapsed={toolbarCollapsed}
+                eraserPanelOpen={eraserPanelOpen}
+                eraserSize={eraserSize}
+                onClear={clearPage}
+                onEraserSizeChange={readOnly ? () => {} : setEraserSize}
+                onRedo={redo}
+                onToggleCollapsed={() => setToolbarCollapsed((value) => !value)}
+                onToggleEraserPanel={readOnly ? () => {} : () => setEraserPanelOpen((value) => !value)}
+                onTogglePenEraser={togglePenAndLastEraser}
+                onToggleQuestionLock={onToggleQuestionLock}
+                onToolChange={selectTool}
+                onUndo={undo}
+                questionLocked={questionLocked}
+              />
+            </div>
+          </div>
 
           <div
             className="relative h-auto w-full max-w-[820px]"
@@ -1546,35 +1202,16 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
               userSelect: "none",
             }}
           >
-            {/* ── Layer 1: Paper background — drawn once ── */}
             <canvas
               ref={paperCanvasRef}
               draggable={false}
               className="block h-full w-full touch-none rounded-[4px] border border-[#3a2b23]/70 shadow-[0_18px_70px_rgba(0,0,0,0.42)] select-none [touch-action:none] [-webkit-touch-callout:none] [-webkit-user-drag:none] [-webkit-user-select:none]"
             />
+            <canvas ref={committedCanvasRef} draggable={false} className={`${LAYER_CLASS} pointer-events-none`} />
+            <canvas ref={inkCanvasRef} draggable={false} className={`${LAYER_CLASS} pointer-events-none`} />
+            <canvas ref={overlayCanvasRef} draggable={false} className={`${LAYER_CLASS} pointer-events-none`} />
 
-            {/* ── Layer 2: Committed strokes ── */}
-            <canvas
-              ref={committedCanvasRef}
-              draggable={false}
-              className={`${LAYER_CLASS} pointer-events-none`}
-            />
-
-            {/* ── Layer 3: Live ink — append only, never cleared mid-stroke ── */}
-            <canvas
-              ref={inkCanvasRef}
-              draggable={false}
-              className={`${LAYER_CLASS} pointer-events-none`}
-            />
-
-            {/* ── Layer 4: Predicted ink — RAF only ── */}
-            <canvas
-              ref={predCanvasRef}
-              draggable={false}
-              className={`${LAYER_CLASS} pointer-events-none`}
-            />
-
-            {/* ── Layer 5: Pointer capture — transparent, receives all events ── */}
+            {/* Pointer layer — transparent; its own pixels are never drawn. */}
             <canvas
               ref={activeCanvasRef}
               inputMode="none"
@@ -1587,50 +1224,31 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
               className={`${ACTIVE_CANVAS_CLASS} ${readOnly ? "pointer-events-none" : ""}`}
               style={{
                 background: "transparent",
-                cursor:
-                  tool === "stroke-eraser" || tool === "pixel-eraser"
-                    ? "none"
-                    : "crosshair",
+                cursor: isEraserTool(tool) ? "none" : "crosshair",
               }}
               onAuxClick={handlePenAuxToolToggle}
               onContextMenu={handleCanvasContextMenu}
               onDragStart={stopDefault}
+              onLostPointerCapture={handleLostPointerCapture}
               onPointerCancel={finishStroke}
               onPointerDown={startStroke}
-              onPointerEnter={updateEraserCursor}
-              onPointerLeave={clearEraserCursor}
+              onPointerLeave={handlePointerLeave}
               onPointerMove={extendStroke}
               onPointerUp={finishStroke}
             />
 
-            {/* ── Eraser cursor ── */}
-            {(tool === "stroke-eraser" || tool === "pixel-eraser") &&
-              eraserPoint && (
-                <>
-                  <div
-                    className="pointer-events-none absolute z-10 rounded-full border border-[#f6c8aa]/85 bg-[#f1d0b9]/10 shadow-[0_0_0_1px_rgba(0,0,0,0.28),0_0_24px_rgba(212,154,113,0.28)] transition-[height,width,opacity] duration-100"
-                    style={{
-                      height: eraserSize * 2,
-                      width: eraserSize * 2,
-                      left: eraserPoint.x,
-                      top: eraserPoint.y,
-                      transform: "translate(-50%, -50%)",
-                    }}
-                  />
-                  <div
-                    className={`pointer-events-none absolute z-10 rounded-full transition-all duration-100 ${
-                      eraserPoint.hitCount
-                        ? "size-2.5 bg-[#f6c8aa] shadow-[0_0_18px_rgba(246,200,170,0.72)]"
-                        : "size-1.5 bg-[#8f8982]/70"
-                    }`}
-                    style={{
-                      left: eraserPoint.x,
-                      top: eraserPoint.y,
-                      transform: "translate(-50%, -50%)",
-                    }}
-                  />
-                </>
-              )}
+            {/* Eraser cursor — moved directly via refs (no React render per move). */}
+            <div
+              ref={eraserRingRef}
+              className="pointer-events-none absolute left-0 top-0 z-10 rounded-full border border-[#f6c8aa]/85 bg-[#f1d0b9]/10 shadow-[0_0_0_1px_rgba(0,0,0,0.28),0_0_24px_rgba(212,154,113,0.28)]"
+              style={{ display: "none" }}
+            />
+            <div
+              ref={eraserDotRef}
+              data-hit="false"
+              className="pointer-events-none absolute left-0 top-0 z-10 size-1.5 rounded-full bg-[#8f8982]/70 data-[hit=true]:size-2.5 data-[hit=true]:bg-[#f6c8aa] data-[hit=true]:shadow-[0_0_18px_rgba(246,200,170,0.72)]"
+              style={{ display: "none" }}
+            />
           </div>
 
           <div className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 rounded-full border border-white/[0.06] bg-[#15110e]/75 px-3 py-1.5 text-[11px] font-medium tracking-[0.06em] text-[#8f8982] backdrop-blur">

@@ -4,40 +4,38 @@ import { cn } from "@/lib/utils"
 
 export default function PageNavigator({
   currentPageIndex,
-  leftOffset = 0,
   maxHeight,
   onAddPage,
   onDeletePage,
   onSelectPage,
   pages,
   readOnly = false,
-  sticky = false,
+  // When set (desktop/iPad widths), the list sticks this many px below the top
+  // of the viewport while its column (the canvas) is on screen, scrolls inside
+  // itself if there are many pages, and leaves with the canvas at its end.
+  stickyTop = null,
   topOffset = 80,
 }) {
-  const resolvedMaxHeight =
-    maxHeight == null ? `calc(100vh - ${topOffset + 16}px)` : `${maxHeight}px`
+  const sticky = stickyTop != null
+  const resolvedMaxHeight = sticky
+    ? `calc(100dvh - ${stickyTop + 16}px)`
+    : maxHeight == null
+      ? `calc(100vh - ${topOffset + 16}px)`
+      : `${maxHeight}px`
 
   return (
     <aside
       className={cn(
-        "overflow-hidden md:w-28",
-        sticky && "md:fixed md:z-40"
+        "overflow-hidden md:flex md:w-28 md:flex-col",
+        sticky && "md:sticky md:z-20"
       )}
       style={
         sticky
-          ? {
-              left: `${leftOffset}px`,
-              top: `${topOffset}px`,
-              height: resolvedMaxHeight,
-              maxHeight: resolvedMaxHeight,
-            }
-          : {
-              height: resolvedMaxHeight,
-              maxHeight: resolvedMaxHeight,
-            }
+          ? { top: `${stickyTop}px`, maxHeight: resolvedMaxHeight }
+          : { height: resolvedMaxHeight, maxHeight: resolvedMaxHeight }
       }
     >
-      <div className="flex max-h-full select-none gap-2 overflow-x-auto p-3 pb-6 [scrollbar-width:none] [scroll-padding-bottom:24px] [&::-webkit-scrollbar]:hidden md:h-full md:flex-col md:overflow-x-hidden md:overflow-y-auto">
+      <div className="flex max-h-full min-h-0 select-none gap-2 overflow-x-auto p-3 pb-6 [scrollbar-width:none] [scroll-padding-bottom:24px] [&::-webkit-scrollbar]:hidden md:flex-1 md:flex-col md:overflow-x-hidden md:overflow-y-auto [-webkit-overflow-scrolling:touch]">
         {pages.map((page, index) => (
           <button
             key={page.id}
