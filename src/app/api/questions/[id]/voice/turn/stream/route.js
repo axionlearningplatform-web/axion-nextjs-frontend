@@ -28,8 +28,10 @@ export async function POST(request, context) {
       headers,
       body: JSON.stringify(body),
       cache: "no-store",
+      signal: request.signal, // a dropped draft reply stops on the server too
     })
   } catch {
+    if (request.signal.aborted) return new Response(null, { status: 499 })
     return Response.json({ detail: "Could not reach the server for the tutor's reply." }, { status: 502 })
   }
   const type = upstream.headers.get("content-type") || ""

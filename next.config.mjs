@@ -13,8 +13,8 @@ const nextConfig = {
     },
   },
   /**
-   * Cross-origin isolation lets the free on-device speech models (Whisper and
-   * Kokoro in the Voice tab) use several CPU threads instead of one (~3-4x faster).
+   * Cross-origin isolation lets the free on-device Whisper speech recognition
+   * (Voice tab) use several CPU threads instead of one (~3-4x faster).
    * "credentialless" still allows public cross-origin resources (e.g. TikZJax in
    * the question editor). Browsers without support simply stay single-threaded.
    */

@@ -1,5 +1,5 @@
-// POST /api/questions/[id]/voice/live/usage — final billed seconds of a GPT-Live
-// session, so Django prints them in its terminal next to the tutor's tokens.
+// POST /api/questions/[id]/voice/live/usage — usage of a finished live call
+// (GPT-Live seconds or Realtime tokens), so Django prints its cost in the terminal.
 
 import { NextResponse } from "next/server"
 
