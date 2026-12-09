@@ -37,6 +37,8 @@ import { pagesToPdf } from "@/services/scanner/imageIO"
 
 // The scanner (camera, edge detection, image processing) loads only when opened.
 const DocumentScanner = dynamic(() => import("@/components/scanner/DocumentScanner"), { ssr: false })
+// Browser-only (speech recognition / WebRTC support is detected on the client).
+const VoiceTutor = dynamic(() => import("@/components/voice/VoiceTutor"), { ssr: false })
 
 const QUESTIONS_API_URL = "/api/questions/"
 const TAGS_API_URL = "/api/questions/tags/"
@@ -1092,8 +1094,9 @@ function AnswerArea({
   const isMcq = question?.question_type === "mcq"
   const locked = submitted && !markingDisabled
   const canMoveNext = Boolean((markingResult || betaSampleRevealed) && !markingLoading)
-  const answerTabs = markingDisabled ? ["type", "draw"] : ["type", "draw", "photo"]
-  const activeAnswerTab = markingDisabled && activeTab === "photo" ? "type" : activeTab
+  const answerTabs = markingDisabled ? ["type", "draw"] : ["type", "draw", "photo", "voice"]
+  const activeAnswerTab =
+    markingDisabled && (activeTab === "photo" || activeTab === "voice") ? "type" : activeTab
   const readingHandwriting = Boolean(readingState?.loading)
   const favouriteStatusUrl =
     canMoveNext && questionId ? `${QUESTIONS_API_URL}favourites/${questionId}/exists/` : null
@@ -1110,7 +1113,8 @@ function AnswerArea({
   const matchedTags = matchedTagsForResult(markingResult)
 
   useEffect(() => {
-    if (activeTab !== "draw" && questionLocked) {
+    // The question can stay pinned while writing on the canvas or the voice notepad.
+    if (activeTab !== "draw" && activeTab !== "voice" && questionLocked) {
       onToggleQuestionLock?.()
     }
     // Intentionally only runs when activeTab changes.
@@ -1556,6 +1560,21 @@ function AnswerArea({
         />
       </div>
 
+      {!markingDisabled && (
+        <div className={activeAnswerTab === "voice" ? "grid gap-5" : "hidden"}>
+          {/* Voice: explain the answer out loud to the tutor. Not marked or saved. */}
+          <VoiceTutor questionId={questionId} isVisible={activeAnswerTab === "voice"} MathText={MarkdownMath} />
+          <HandwritingCanvas
+            variant="notepad"
+            isVisible={activeAnswerTab === "voice"}
+            lockedQuestionHeight={lockedQuestionHeight}
+            onToggleQuestionLock={onToggleQuestionLock}
+            questionId={questionId}
+            questionLocked={questionLocked}
+          />
+        </div>
+      )}
+
       <div className={activeAnswerTab === "photo" ? "block" : "hidden"}>
         <div className="rounded-[3px] border border-white/[0.06] bg-[#1a1714] p-5">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -1712,6 +1731,7 @@ function AnswerArea({
             Save Question
           </button>
         )}
+        {(activeAnswerTab !== "voice" || canMoveNext) && (
         <button
           type="button"
           disabled={markingLoading || readingHandwriting || (submitted && !canMoveNext)}
@@ -1731,6 +1751,7 @@ function AnswerArea({
             <ArrowRight className="size-[18px]" />
           )}
         </button>
+        )}
       </div>
 
       {readingState?.source === activeAnswerTab && (

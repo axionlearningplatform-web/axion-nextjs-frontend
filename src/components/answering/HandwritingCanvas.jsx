@@ -179,9 +179,13 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
     questionId,
     questionLocked = false,
     readOnly = false,
+    // "notepad": scratch paper for the Voice tab — one page, no page list,
+    // never exported or marked.
+    variant = "answer",
   },
   ref
 ) {
+  const isNotepad = variant === "notepad"
   const paperCanvasRef = useRef(null)
   const committedCanvasRef = useRef(null)
   const inkCanvasRef = useRef(null)
@@ -1141,18 +1145,36 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
     // overflow-clip (not overflow-hidden) keeps the rounded corners while still
     // letting the toolbar and page list use position: sticky.
     <div className="overflow-clip rounded-[6px] border border-white/[0.06] bg-[#120f0d]">
-      <div className="flex min-h-[640px] flex-col md:flex-row">
-        <div className="shrink-0 md:w-28">
-          <PageNavigator
-            currentPageIndex={currentPageIndex}
-            onAddPage={addPage}
-            onDeletePage={deletePage}
-            onSelectPage={selectPage}
-            pages={pages}
-            readOnly={readOnly}
-            stickyTop={floatingControlsTop}
-          />
+      {isNotepad && (
+        <div className="flex items-center justify-between gap-3 border-b border-white/[0.06] bg-[#15110e] px-4 py-2.5">
+          <p className="text-[11px] tracking-[0.04em] text-[#8f8378]">
+            <span className="font-semibold uppercase tracking-[0.12em] text-[#dba476]">Notepad</span>
+            <span className="ml-2 text-[#5f5953]">Jot ideas before you explain. Not marked or sent anywhere.</span>
+          </p>
+          <button
+            type="button"
+            onClick={clearPage}
+            disabled={readOnly}
+            className="shrink-0 rounded-[2px] border border-white/[0.08] px-3 py-1.5 text-[11px] font-medium tracking-[0.04em] text-[#9b8f84] transition-colors hover:border-[#c8864a]/50 hover:text-[#dba476] disabled:opacity-50"
+          >
+            Clear notepad
+          </button>
         </div>
+      )}
+      <div className={isNotepad ? "flex min-h-[420px] flex-col" : "flex min-h-[640px] flex-col md:flex-row"}>
+        {!isNotepad && (
+          <div className="shrink-0 md:w-28">
+            <PageNavigator
+              currentPageIndex={currentPageIndex}
+              onAddPage={addPage}
+              onDeletePage={deletePage}
+              onSelectPage={selectPage}
+              pages={pages}
+              readOnly={readOnly}
+              stickyTop={floatingControlsTop}
+            />
+          </div>
+        )}
         <div
           className="relative flex min-w-0 flex-1 justify-center bg-[#100d0b] p-4 outline-none select-none [-webkit-touch-callout:none] [-webkit-user-drag:none] [-webkit-user-select:none] md:p-6"
           onContextMenu={handleCanvasContextMenu}
@@ -1250,9 +1272,11 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
             />
           </div>
 
-          <div className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 rounded-full border border-white/[0.06] bg-[#15110e]/75 px-3 py-1.5 text-[11px] font-medium tracking-[0.06em] text-[#8f8982] backdrop-blur">
-            Page {currentPageIndex + 1} of {pages.length}
-          </div>
+          {!isNotepad && (
+            <div className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 rounded-full border border-white/[0.06] bg-[#15110e]/75 px-3 py-1.5 text-[11px] font-medium tracking-[0.06em] text-[#8f8982] backdrop-blur">
+              Page {currentPageIndex + 1} of {pages.length}
+            </div>
+          )}
         </div>
       </div>
     </div>
