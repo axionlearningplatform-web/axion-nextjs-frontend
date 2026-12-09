@@ -681,7 +681,9 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
   }
 
   function selectPage(pageIndex) {
-    if (readOnly || pageIndex === currentPageIndexRef.current) return
+    // Allowed after submitting too: the student can still look through their
+    // pages; drawing, adding and deleting stay locked.
+    if (pageIndex === currentPageIndexRef.current) return
     if (activePointerRef.current !== null) return
     saveCurrentPageScrollPosition()
     currentPageIndexRef.current = pageIndex

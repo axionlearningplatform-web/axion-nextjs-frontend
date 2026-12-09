@@ -145,7 +145,10 @@ class LocalSpeech {
   // still being generated or played (used to speak a reply while it streams in).
   // Sentence N+1 is generated while sentence N plays, so there are no gaps.
   //   const s = speech.startSpeech({ voice, onStart }); s.add("First."); ...; s.end(); await s.done
-  startSpeech({ voice = "af_heart", onStart } = {}) {
+  // addAudio(samples, rate) plays audio generated elsewhere (OpenAI speech
+  // streamed from the server) through the same ordered, gap-free playback.
+  // `lead` = seconds of buffer before the first sound (absorbs network jitter).
+  startSpeech({ voice = "af_heart", onStart, lead = 0.03 } = {}) {
     this.stopSpeaking()
     this.unlockAudio()
     const context = this.audioContext
@@ -205,7 +208,7 @@ class LocalSpeech {
       const source = context.createBufferSource()
       source.buffer = buffer
       source.connect(context.destination)
-      const startAt = Math.max(context.currentTime + 0.03, playback.playHead)
+      const startAt = Math.max(context.currentTime + lead, playback.playHead)
       source.start(startAt)
       playback.playHead = startAt + buffer.duration
       playback.sources.add(source)
@@ -237,6 +240,10 @@ class LocalSpeech {
             playback.pending -= 1
             finishIfDone()
           })
+      },
+      addAudio: (samples, sampleRate) => {
+        if (playback.stopped || playback.ended) return
+        onAudio(samples, sampleRate)
       },
       end: () => {
         playback.ended = true
@@ -305,4 +312,16 @@ function resample(input, fromRate, toRate) {
     output[i] = sum / (end - start)
   }
   return output
+}
+
+// Base64 16-bit little-endian PCM (OpenAI speech) -> Float32 samples for Web Audio.
+export function pcm16Base64ToFloat32(base64) {
+  const binary = atob(base64)
+  const samples = new Float32Array(binary.length >> 1)
+  for (let i = 0; i < samples.length; i += 1) {
+    let value = binary.charCodeAt(2 * i) | (binary.charCodeAt(2 * i + 1) << 8)
+    if (value >= 0x8000) value -= 0x10000
+    samples[i] = value / 32768
+  }
+  return samples
 }

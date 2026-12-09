@@ -1090,13 +1090,20 @@ function AnswerArea({
   const scanUrlsRef = useRef(new Set())
   const [scannerTask, setScannerTask] = useState(null) // { mode: "new" | "retake" | "edit", page? }
   const [previewIndex, setPreviewIndex] = useState(null)
+  // The Voice tutor has nothing to mark: once its conversation is finished or
+  // stopped, the student can move on.
+  const [voiceFinished, setVoiceFinished] = useState(false)
   const pagesUsed = scans.length + uploads.length
   const isMcq = question?.question_type === "mcq"
   const locked = submitted && !markingDisabled
-  const canMoveNext = Boolean((markingResult || betaSampleRevealed) && !markingLoading)
   const answerTabs = markingDisabled ? ["type", "draw"] : ["type", "draw", "photo", "voice"]
   const activeAnswerTab =
     markingDisabled && (activeTab === "photo" || activeTab === "voice") ? "type" : activeTab
+  const marked = Boolean((markingResult || betaSampleRevealed) && !markingLoading)
+  // Marking failed after submitting: never a dead end — retry or move on.
+  const markingFailed = Boolean(submitted && markingError && !markingResult && !markingLoading)
+  const voiceDone = activeAnswerTab === "voice" && voiceFinished
+  const canMoveNext = marked || markingFailed || voiceDone
   const readingHandwriting = Boolean(readingState?.loading)
   const favouriteStatusUrl =
     canMoveNext && questionId ? `${QUESTIONS_API_URL}favourites/${questionId}/exists/` : null
@@ -1127,6 +1134,16 @@ function AnswerArea({
       return
     }
     if (locked && !markingDisabled) return
+    await sendAnswer()
+  }
+
+  // "Try again" after marking failed: submit the same answer once more.
+  async function retryMarking() {
+    if (markingLoading || readingHandwriting) return
+    await sendAnswer()
+  }
+
+  async function sendAnswer() {
     if (isMcq) {
       if (!selectedMcqOption) {
         onSubmit({})
@@ -1563,7 +1580,12 @@ function AnswerArea({
       {!markingDisabled && (
         <div className={activeAnswerTab === "voice" ? "grid gap-5" : "hidden"}>
           {/* Voice: explain the answer out loud to the tutor. Not marked or saved. */}
-          <VoiceTutor questionId={questionId} isVisible={activeAnswerTab === "voice"} MathText={MarkdownMath} />
+          <VoiceTutor
+            questionId={questionId}
+            isVisible={activeAnswerTab === "voice"}
+            MathText={MarkdownMath}
+            onFinishedChange={setVoiceFinished}
+          />
           <HandwritingCanvas
             variant="notepad"
             isVisible={activeAnswerTab === "voice"}
@@ -1764,10 +1786,10 @@ function AnswerArea({
             {markingError && (
               <div className="flex items-center gap-4">
                 <p className="flex-1 text-[13px] text-[#d99658]">{markingError}</p>
-                {!submitted && (
+                {(!submitted || markingFailed) && (
                   <button
                     type="button"
-                    onClick={submitAnswer}
+                    onClick={markingFailed ? retryMarking : submitAnswer}
                     className="shrink-0 text-[12px] font-medium text-[#dba476] underline underline-offset-2"
                   >
                     Try again
@@ -2021,7 +2043,7 @@ function AnswerArea({
       )}
       {saveModalOpen && (
         <SaveQuestionModal
-          canSaveResponse={canMoveNext && !isMcq && (activeAnswerTab === "type" || activeAnswerTab === "draw")}
+          canSaveResponse={Boolean(markingResult) && !markingLoading && !isMcq && (activeAnswerTab === "type" || activeAnswerTab === "draw")}
           existingNote={resolvedFavouriteStatus.note || ""}
           favourited={Boolean(resolvedFavouriteStatus.favourited)}
           loading={savingFavourite}

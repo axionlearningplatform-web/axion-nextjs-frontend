@@ -36,7 +36,7 @@ import fetcher from "@/lib/fetcher"
 import { cn } from "@/lib/utils"
 import { Dictation, dictationSupport } from "@/services/voice/dictation"
 import { LiveConversation, liveSupport } from "@/services/voice/liveSession"
-import { getLocalSpeech, localSpeechSupport } from "@/services/voice/localSpeech"
+import { getLocalSpeech, localSpeechSupport, pcm16Base64ToFloat32 } from "@/services/voice/localSpeech"
 import { VoiceRecorder, recorderSupport } from "@/services/voice/recorder"
 
 const CONFIG_URL = "/api/questions/voice/config"
@@ -68,12 +68,14 @@ function Waveform({ levels }) {
 // (onSentence) so the voice can start before the whole reply is written; the
 // last line is the checked result. Throws { streamUnavailable } if the server
 // can't stream, so the caller can fall back to the normal request.
-async function streamTutorTurn(questionId, history, onSentence) {
+// With speak=true and OpenAI speech switched on (VOICE_OPENAI_TTS), the same
+// stream also carries the spoken audio: onAudio(base64 PCM) ... onAudioEnd().
+async function streamTutorTurn(questionId, history, { speak = false, onSentence, onFinal, onAudio, onAudioEnd } = {}) {
   const response = await fetch(`/api/questions/${questionId}/voice/turn/stream`, {
     method: "POST",
     credentials: "include",
     headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
-    body: JSON.stringify({ mode: "chat", history }),
+    body: JSON.stringify({ mode: "chat", history, speak }),
   })
   const type = response.headers.get("content-type") || ""
   if (!response.ok || !type.includes("ndjson") || !response.body) {
@@ -96,9 +98,13 @@ async function streamTutorTurn(questionId, history, onSentence) {
       buffer = buffer.slice(newline + 1)
       if (!line) continue
       const event = JSON.parse(line)
-      if (event.type === "sentence") onSentence(event.text)
-      else if (event.type === "final") final = event
-      else if (event.type === "error") throw new Error(event.detail || "The tutor could not reply.")
+      if (event.type === "sentence") onSentence?.(event.text)
+      else if (event.type === "audio") onAudio?.(event.pcm)
+      else if (event.type === "audio_done" || event.type === "audio_error") onAudioEnd?.(event)
+      else if (event.type === "final") {
+        final = event
+        onFinal?.(event) // show the text now, even while the voice is still streaming
+      } else if (event.type === "error") throw new Error(event.detail || "The tutor could not reply.")
     }
   }
   if (!final) throw new Error("The tutor's reply was cut off. Try again.")
@@ -250,7 +256,7 @@ function ThinkingDots() {
   )
 }
 
-export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
+export default function VoiceTutor({ questionId, isVisible = true, MathText, onFinishedChange }) {
   const { data: config, error: configError } = useSWR(CONFIG_URL, fetcher, { revalidateOnFocus: false })
   const mode = config?.mode === "live" ? "live" : "chat"
   const maxSpeechSeconds = config?.max_speech_seconds || 60
@@ -303,7 +309,10 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
   // Free on-device Whisper when possible; the browser's own dictation otherwise.
   const useRecorder = mode === "chat" && support.local && support.recorder.supported
   const whisperModel = config?.whisper_model === "base" ? "base" : "small"
-  const ttsAvailable = Boolean(config?.tts) && useRecorder
+  // Who speaks the replies: OpenAI (streamed from the server, VOICE_OPENAI_TTS)
+  // or free on-device Kokoro.
+  const ttsEngine = config?.tts_engine === "openai" ? "openai" : "kokoro"
+  const ttsAvailable = Boolean(config?.tts) && (ttsEngine === "openai" ? mode === "chat" : useRecorder)
   const speakReplies = ttsAvailable && (speakOverride ?? true)
   const canDictate = useRecorder || support.dictation.supported
   const showTyping = typing || (mode === "chat" && !canDictate)
@@ -330,8 +339,8 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
   useEffect(() => {
     if (!isVisible || !useRecorder) return
     speech.loadStt(whisperModel)
-    if (ttsAvailable) speech.loadTts()
-  }, [isVisible, useRecorder, whisperModel, ttsAvailable, speech])
+    if (ttsAvailable && ttsEngine === "kokoro") speech.loadTts() // OpenAI voice needs no download
+  }, [isVisible, useRecorder, whisperModel, ttsAvailable, ttsEngine, speech])
 
   // Leaving the tab stops listening / ends a live call (no spend while hidden).
   useEffect(() => {
@@ -344,6 +353,12 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
     getLocalSpeech().stopSpeaking()
     liveRef.current?.end("user")
   }, [isVisible])
+
+  // Tell the page when the conversation is over (finished, ended or stopped),
+  // so the student can move to the next question.
+  useEffect(() => {
+    onFinishedChange?.(phase === "done")
+  }, [phase, onFinishedChange])
 
   // Live call clock.
   useEffect(() => {
@@ -520,51 +535,75 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
 
   async function askTutor(history) {
     const conversation = conversationIdRef.current
+    const current = () => conversation === conversationIdRef.current
     setPhase("thinking")
     setError("")
     setRetryHistory(null)
-    // Speak while the reply streams in: the first sentence starts playing as
-    // soon as it is written, before the rest of the reply (or the text) is ready.
+    // The voice starts while the reply is still streaming in: with Kokoro each
+    // sentence is spoken as soon as it is written; with OpenAI speech the audio
+    // itself streams from the server and plays as it arrives.
     const voice = config?.tts_voice || "af_heart"
-    const canSpeak = speakReplies && speech.state.tts.status === "ready"
+    const useOpenAI = speakReplies && ttsEngine === "openai"
+    const useKokoro = speakReplies && ttsEngine === "kokoro" && speech.state.tts.status === "ready"
     let session = null
-    const say = (sentence) => {
-      if (!canSpeak || conversation !== conversationIdRef.current || !sentence) return
+    const ensureSession = () => {
       if (!session) {
         session = speech.startSpeech({
           voice,
+          lead: useOpenAI ? 0.12 : 0.03,
           onStart: () => {
-            if (conversation === conversationIdRef.current) setPhase("speaking")
+            if (current()) setPhase("speaking")
           },
         })
       }
-      session.add(sentence)
+      return session
     }
-    try {
-      let result
-      try {
-        result = await streamTutorTurn(questionId, history, say)
-      } catch (streamError) {
-        if (!streamError.streamUnavailable || session) throw streamError
-        result = await requestTutorTurn(questionId, history, "chat") // older server: no streaming
-      }
-      if (conversation !== conversationIdRef.current) return
+    const say = (sentence) => {
+      if (useKokoro && current() && sentence) ensureSession().add(sentence)
+    }
+    let shown = null
+    const showReply = (result) => {
+      if (shown || !current()) return
+      shown = result
       commitMessages([
         ...messagesRef.current,
         { id: nextId(), role: "tutor", text: result.reply, status: result.status },
       ])
       setTurn(result.turn || 0)
+    }
+    try {
+      let result
+      try {
+        result = await streamTutorTurn(questionId, history, {
+          speak: useOpenAI,
+          onSentence: say,
+          onFinal: showReply,
+          onAudio: (pcm) => {
+            if (useOpenAI && current()) ensureSession().addAudio(pcm16Base64ToFloat32(pcm), 24000)
+          },
+          onAudioEnd: (event) => {
+            if (event.type === "audio_error" && current() && !session) {
+              setNotice("The voice is unavailable right now; the reply is shown as text.")
+            }
+          },
+        })
+      } catch (streamError) {
+        if (!streamError.streamUnavailable || session) throw streamError
+        result = await requestTutorTurn(questionId, history, "chat") // older server: no streaming
+      }
+      if (!current()) return
+      showReply(result)
       const finished = result.status === "resolved" || result.status === "wrap_up"
       if (finished) releaseMicrophone()
-      // Nothing streamed (e.g. the model put the fields in another order): speak it all now.
-      if (!session && result.speech) say(result.speech)
+      // Kokoro and nothing streamed (fields in another order): speak it all now.
+      if (!session && useKokoro && result.speech) say(result.speech)
       let spoke = false
       if (session) {
         session.end()
         setPhase("speaking")
         await session.done // never record while it speaks
         spoke = true
-        if (conversation !== conversationIdRef.current) return
+        if (!current()) return
       }
       if (finished) {
         setOutcome(result.status)
@@ -576,7 +615,7 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
       if (canDictate && !typingRef.current) {
         autoListenRef.current = setTimeout(
           () => {
-            if (conversation === conversationIdRef.current && !typingRef.current && visibleRef.current) {
+            if (current() && !typingRef.current && visibleRef.current) {
               startListening({ fromGesture: false })
             }
           },
@@ -585,7 +624,7 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
       }
     } catch (requestError) {
       if (session) speech.stopSpeaking()
-      if (conversation !== conversationIdRef.current) return
+      if (!current()) return
       setError(requestError.message || "The tutor could not reply.")
       setRetryHistory(history)
       setPhase("ready")
@@ -651,6 +690,20 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
 
   function endLive() {
     liveRef.current?.end("user")
+  }
+
+  // Chat: the student stops the conversation themselves.
+  function endChat() {
+    conversationIdRef.current += 1 // ignore a reply still on its way
+    clearTimeout(autoListenRef.current)
+    dictationRef.current?.abort()
+    recorderRef.current?.discard()
+    releaseMicrophone()
+    speech.stopSpeaking()
+    setDraft("")
+    setRetryHistory(null)
+    setOutcome("user")
+    setPhase("done")
   }
 
   // ── shared ─────────────────────────────────────────────────────────────────
@@ -783,7 +836,9 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
           {mode === "live"
             ? `Live voice · ${config.live_model || "GPT-Live"}`
             : useRecorder
-              ? "On-device voice · free"
+              ? ttsEngine === "openai" && ttsAvailable
+                ? "Whisper + OpenAI voice"
+                : "On-device voice · free"
               : "Dictation · text replies"}
         </span>
         {ttsAvailable && (
@@ -811,7 +866,7 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
         </span>
       </div>
 
-      {useRecorder && <SpeechModelStatus state={speechState} tts={ttsAvailable} />}
+      {useRecorder && <SpeechModelStatus state={speechState} tts={ttsAvailable && ttsEngine === "kokoro"} />}
 
       <div ref={scrollRef} className="max-h-[440px] min-h-[200px] space-y-3 overflow-y-auto px-5 py-5">
         {!started && (
@@ -952,6 +1007,17 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText }) {
                 <button
                   type="button"
                   onClick={endLive}
+                  className="inline-flex items-center gap-2 rounded-[2px] border border-white/[0.08] px-4 py-2 text-[12px] text-[#9b8f84] transition-colors hover:border-[#d9774f]/50 hover:text-[#e8a07f]"
+                >
+                  <PhoneOff className="size-3.5" />
+                  End conversation
+                </button>
+              )}
+
+              {mode === "chat" && messages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={endChat}
                   className="inline-flex items-center gap-2 rounded-[2px] border border-white/[0.08] px-4 py-2 text-[12px] text-[#9b8f84] transition-colors hover:border-[#d9774f]/50 hover:text-[#e8a07f]"
                 >
                   <PhoneOff className="size-3.5" />
