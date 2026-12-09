@@ -1,6 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import dynamic from "next/dynamic"
 import { useParams } from "next/navigation"
 import ReactMarkdown from "react-markdown"
 import remarkMath from "remark-math"
@@ -11,10 +12,17 @@ import {
   ArrowRight,
   Bookmark,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Crop,
   Keyboard,
   Lightbulb,
   Loader2,
+  RotateCcw,
+  ScanLine,
   Sigma,
+  Trash2,
+  Upload,
   X,
 } from "lucide-react"
 
@@ -22,72 +30,140 @@ import HandwritingCanvas from "@/components/answering/HandwritingCanvas"
 import { useAuth } from "@/components/authProvider"
 import SaveQuestionModal from "@/components/favourites/SaveQuestionModal"
 import fetcher from "@/lib/fetcher"
-import { cn } from "@/lib/utils"
+import { cn, createId as createUploadId } from "@/lib/utils"
 import { subjectIsMathematics } from "@/lib/subjectMath"
 import { exportStrokeDataForStorage } from "@/services/handwriting/answer_export"
+import { pagesToPdf } from "@/services/scanner/imageIO"
+
+// The scanner (camera, edge detection, image processing) loads only when opened.
+const DocumentScanner = dynamic(() => import("@/components/scanner/DocumentScanner"), { ssr: false })
 
 const QUESTIONS_API_URL = "/api/questions/"
 const TAGS_API_URL = "/api/questions/tags/"
 const STORAGE_PREFIX = "axon-daily-practice"
 const AMBER = "#c8864a"
 
-// Handwritten answers: MyScript reads the canvas strokes (/api/ink/recognize),
-// and its transcript is what the OpenAI marking model marks. This card shows
-// the student exactly what was read, above the marking result.
-function MyScriptResultCard({ state, onRetry }) {
+// Handwritten answers are read into text before marking: the canvas by
+// MyScript (/api/ink/recognize), uploaded photos/PDFs by the vision model
+// (/api/questions/[id]/transcribe). This card shows the student exactly the
+// transcript the marking model receives, above the marking result.
+function ReadingCard({ state, onRetry }) {
   if (!state) return null
-  const writtenPages = state.data ? state.data.pages.filter((page) => !page.empty) : []
+  const lines = String(state.data?.transcript || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
   return (
     <div className="mt-5 rounded-[3px] border border-white/[0.06] bg-[#1a1714] p-5">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#dba476]">Your handwriting, as read</p>
-        {state.data && (
-          <p className="text-[12px] text-[#6f6861]">
-            {state.data.requests} request{state.data.requests === 1 ? "" : "s"} used · {state.data.ms} ms
-          </p>
-        )}
+        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#dba476]">
+          {state.source === "photo" ? "Your work, as read" : "Your handwriting, as read"}
+        </p>
+        {state.data?.meta && <p className="text-[12px] text-[#6f6861]">{state.data.meta}</p>}
       </div>
       {state.loading && (
         <p className="mt-4 inline-flex items-center gap-2 text-[13px] text-[#9b8f84]">
           <Loader2 className="size-4 animate-spin" />
-          Reading your handwriting...
+          {state.source === "photo" ? "Reading your uploaded work..." : "Reading your handwriting..."}
         </p>
       )}
       {state.error && (
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <p className="flex-1 text-[13px] text-[#d99658]">{state.error}</p>
-          <button
-            type="button"
-            onClick={onRetry}
-            className="h-8 rounded-[3px] border border-white/[0.08] px-3 text-[11px] text-[#9b8f84] hover:text-[#dba476]"
-          >
-            Try again
-          </button>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="h-8 rounded-[3px] border border-white/[0.08] px-3 text-[11px] text-[#9b8f84] hover:text-[#dba476]"
+            >
+              Try again
+            </button>
+          )}
         </div>
       )}
-      {state.data && (
-        <div className="mt-4 grid gap-4">
-          {writtenPages.length === 0 && (
-            <p className="text-[13px] text-[#9b8f84]">Nothing written on the canvas yet.</p>
+      {lines.length > 0 && (
+        <div className="mt-4 grid gap-1.5">
+          {/* Each line is exactly the text the marking model receives (maths in $...$). */}
+          {lines.map((line, i) =>
+            line === "---" || /^\[Page \d+\]$/.test(line) ? (
+              <p key={i} className="mt-2 text-[10px] uppercase tracking-[0.14em] text-[#6f6861]">
+                {line === "---" ? "Next page" : line.slice(1, -1)}
+              </p>
+            ) : (
+              <MarkdownMath key={i} className="text-[15px] leading-relaxed text-[#e8e4dc] [&_p]:my-0">
+                {line}
+              </MarkdownMath>
+            )
           )}
-          {writtenPages.map((page) => (
-            <div key={page.index} className="grid gap-2">
-              {state.data.pages.length > 1 && (
-                <p className="text-[10px] uppercase tracking-[0.14em] text-[#6f6861]">Page {page.index + 1}</p>
-              )}
-              {page.blocks.length === 0 && <p className="text-[13px] text-[#9b8f84]">No text or maths recognised.</p>}
-              {/* Each label is exactly the text the marking model receives (maths already in $...$). */}
-              {page.blocks.map((block, i) => (
-                <MarkdownMath key={i} className="text-[15px] leading-relaxed text-[#e8e4dc] [&_p]:my-0">
-                  {block.label}
-                </MarkdownMath>
-              ))}
-            </div>
-          ))}
         </div>
       )}
     </div>
   )
+}
+
+// Photo tab limits (the backend enforces the same): scanned pages + uploaded files.
+const MAX_ANSWER_PAGES = 8
+const UPLOAD_MAX_BYTES = 15 * 1024 * 1024
+const UPLOAD_ACCEPT = "image/*,.pdf,application/pdf"
+
+function ScanAction({ label, icon: Icon, onClick, disabled }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={label}
+      aria-label={label}
+      className="flex h-9 flex-1 items-center justify-center rounded-[2px] text-[#9b8f84] transition-colors hover:bg-white/[0.05] hover:text-[#efbd94] disabled:pointer-events-none disabled:opacity-30"
+    >
+      <Icon className="size-4" />
+    </button>
+  )
+}
+
+/** Full-screen view of the scanned pages, with previous/next. */
+function ScanPreview({ pages, index, onIndex, onClose }) {
+  const page = pages[index]
+  return (
+    <div className="fixed inset-0 z-[90] flex flex-col bg-black/90" role="dialog" aria-modal="true" aria-label="Scanned page preview">
+      <div className="flex h-14 shrink-0 items-center justify-between px-4 text-[#e8e4dc]">
+        <p className="text-[13px] font-semibold">
+          Page {index + 1} of {pages.length}
+        </p>
+        <button type="button" onClick={onClose} className="flex size-10 items-center justify-center rounded-full hover:bg-white/[0.08]" aria-label="Close preview">
+          <X className="size-5" />
+        </button>
+      </div>
+      <div className="relative flex min-h-0 flex-1 items-center justify-center p-4">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={page.resultUrl} alt={`Scanned page ${index + 1}`} className="max-h-full max-w-full bg-white object-contain" />
+        {index > 0 && (
+          <button
+            type="button"
+            onClick={() => onIndex(index - 1)}
+            className="absolute left-3 top-1/2 flex size-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
+            aria-label="Previous page"
+          >
+            <ChevronLeft className="size-6" />
+          </button>
+        )}
+        {index < pages.length - 1 && (
+          <button
+            type="button"
+            onClick={() => onIndex(index + 1)}
+            className="absolute right-3 top-1/2 flex size-11 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-white"
+            aria-label="Next page"
+          >
+            <ChevronRight className="size-6" />
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function formatBytes(bytes) {
+  return bytes >= 1024 * 1024 ? (bytes / (1024 * 1024)).toFixed(1) + " MB" : Math.max(1, Math.round(bytes / 1024)) + " KB"
 }
 
 const sections = [
@@ -1003,13 +1079,22 @@ function AnswerArea({
   const [savingFavourite, setSavingFavourite] = useState(false)
   const [favouriteOverride, setFavouriteOverride] = useState(null)
   const handwritingRef = useRef(null)
-  const [myscriptState, setMyscriptState] = useState(null)
+  // { source: "draw" | "photo", loading?, data?: { transcript, meta }, error? }
+  const [readingState, setReadingState] = useState(null)
+  const [uploads, setUploads] = useState([])
+  // Scanned pages (from the in-app scanner), in answer order. Temporary: they
+  // live only while this question is open.
+  const [scans, setScans] = useState([])
+  const scanUrlsRef = useRef(new Set())
+  const [scannerTask, setScannerTask] = useState(null) // { mode: "new" | "retake" | "edit", page? }
+  const [previewIndex, setPreviewIndex] = useState(null)
+  const pagesUsed = scans.length + uploads.length
   const isMcq = question?.question_type === "mcq"
   const locked = submitted && !markingDisabled
   const canMoveNext = Boolean((markingResult || betaSampleRevealed) && !markingLoading)
-  const answerTabs = ["type", "draw"]
-  const activeAnswerTab = activeTab
-  const readingHandwriting = Boolean(myscriptState?.loading)
+  const answerTabs = markingDisabled ? ["type", "draw"] : ["type", "draw", "photo"]
+  const activeAnswerTab = markingDisabled && activeTab === "photo" ? "type" : activeTab
+  const readingHandwriting = Boolean(readingState?.loading)
   const favouriteStatusUrl =
     canMoveNext && questionId ? `${QUESTIONS_API_URL}favourites/${questionId}/exists/` : null
   const {
@@ -1059,7 +1144,7 @@ function AnswerArea({
       if (!handwritingRef.current) return
       const { stroke_data: strokeData } = await handwritingRef.current.exportAnswer()
       if (!strokeDataHasInk(strokeData)) {
-        setMyscriptState({ error: "Nothing is written on the canvas yet." })
+        setReadingState({ source: "draw", error: "Nothing is written on the canvas yet." })
         return
       }
       setSubmitted(true)
@@ -1072,7 +1157,8 @@ function AnswerArea({
       }
       if (!reading.transcript) {
         setSubmitted(false)
-        setMyscriptState({
+        setReadingState({
+          source: "draw",
           data: reading,
           error: "No text or maths could be read from the canvas. Check your writing and submit again.",
         })
@@ -1086,18 +1172,147 @@ function AnswerArea({
       return
     }
 
+    if (activeAnswerTab === "photo") {
+      if (!uploads.length && !scans.length) {
+        setReadingState({ source: "photo", error: "Scan or upload your working first." })
+        return
+      }
+      setSubmitted(true)
+      setSubmittedTab("photo")
+      // 1. The vision model reads the pages. 2. The transcript is marked like any other answer.
+      const reading = await readUploads(uploads, scans)
+      if (!reading) {
+        setSubmitted(false)
+        return
+      }
+      if (!reading.transcript) {
+        setSubmitted(false)
+        setReadingState({
+          source: "photo",
+          data: reading,
+          error: "No written work could be found in the upload. Check the photo is clear and try again.",
+        })
+        return
+      }
+      onSubmit({ submission_type: "file", response_text: reading.transcript })
+      return
+    }
+
     const text = typedAnswer.trim()
     if (!text) return
     setSubmitted(true)
     setSubmittedTab("type")
-    setMyscriptState(null)
+    setReadingState(null)
     onSubmit({ submission_type: "text", response_text: text })
+  }
+
+  // Photo tab: scanned pages (as one PDF, in order) + uploaded files → backend vision reader.
+  async function readUploads(items, scannedPages) {
+    setReadingState({ source: "photo", loading: true })
+    try {
+      const formData = new FormData()
+      if (scannedPages.length) formData.append("files", await pagesToPdf(scannedPages), "scan.pdf")
+      items.forEach((item) => formData.append("files", item.file, item.file.name))
+      const response = await fetch(`${QUESTIONS_API_URL}${questionId}/transcribe`, {
+        method: "POST",
+        credentials: "include",
+        headers: { Accept: "application/json" },
+        body: formData,
+      })
+      const data = await parseJsonResponse(response)
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not read your work (HTTP " + response.status + ").")
+      }
+      const skipped = data.pages_blank ? ` · ${data.pages_blank} blank skipped` : ""
+      const meta = `${data.pages_sent || 0} page${data.pages_sent === 1 ? "" : "s"} read${skipped}`
+      setReadingState({ source: "photo", data: { ...data, meta } })
+      return data
+    } catch (error) {
+      setReadingState({ source: "photo", error: error.message || "Could not read your work." })
+      return null
+    }
+  }
+
+  function addUploads(fileList) {
+    if (locked) return
+    const incoming = Array.from(fileList || [])
+    const problems = []
+    const accepted = []
+    for (const file of incoming) {
+      const name = file.name || "upload"
+      const isPdf = file.type === "application/pdf" || name.toLowerCase().endsWith(".pdf")
+      const isImage = file.type.startsWith("image/")
+      if (!isPdf && !isImage) problems.push(`${name} is not an image or PDF.`)
+      else if (/\.(heic|heif)$/i.test(name) || /hei[cf]/i.test(file.type)) problems.push(`${name}: export HEIC photos as JPG first.`)
+      else if (file.size > UPLOAD_MAX_BYTES) problems.push(`${name} is larger than 15 MB.`)
+      else accepted.push({ id: createUploadId(), file, isPdf, previewUrl: isImage ? URL.createObjectURL(file) : "" })
+    }
+    const room = Math.max(0, MAX_ANSWER_PAGES - uploads.length)
+    if (accepted.length > room) problems.push(`Upload at most ${MAX_ANSWER_PAGES} files.`)
+    accepted.slice(room).forEach((item) => item.previewUrl && URL.revokeObjectURL(item.previewUrl))
+    setUploads([...uploads, ...accepted.slice(0, room)])
+    setReadingState(problems.length ? { source: "photo", error: problems.join(" ") } : null)
+  }
+
+  function commitScans(next) {
+    // Revoke preview URLs of pages that are gone (replaced or removed).
+    // (The same Set is updated in place so the unmount cleanup sees the latest URLs.)
+    const keep = new Set(next.map((page) => page.resultUrl))
+    const urls = scanUrlsRef.current
+    urls.forEach((url) => {
+      if (!keep.has(url)) {
+        URL.revokeObjectURL(url)
+        urls.delete(url)
+      }
+    })
+    keep.forEach((url) => urls.add(url))
+    setScans(next)
+  }
+
+  function handleScannerComplete(pages, task) {
+    setScannerTask(null)
+    if (!pages.length) return
+    if (task?.mode === "new") {
+      commitScans([...scans, ...pages].slice(0, MAX_ANSWER_PAGES - uploads.length))
+    } else {
+      const [page] = pages
+      commitScans(scans.map((existing) => (existing.id === task.page.id ? page : existing)))
+    }
+    setReadingState(null)
+  }
+
+  function moveScan(index, step) {
+    if (locked) return
+    const target = index + step
+    if (target < 0 || target >= scans.length) return
+    const next = [...scans]
+    ;[next[index], next[target]] = [next[target], next[index]]
+    commitScans(next)
+  }
+
+  function removeScan(id) {
+    if (locked) return
+    commitScans(scans.filter((page) => page.id !== id))
+    setPreviewIndex(null)
+  }
+
+  // Free scan previews when leaving the question.
+  useEffect(() => {
+    const urls = scanUrlsRef.current
+    return () => urls.forEach((url) => URL.revokeObjectURL(url))
+  }, [])
+
+  function removeUpload(id) {
+    if (locked) return
+    const item = uploads.find((entry) => entry.id === id)
+    if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl)
+    setUploads(uploads.filter((entry) => entry.id !== id))
   }
 
   // Send the canvas strokes to MyScript (via our server route). Returns the
   // reading ({ pages, transcript, ... }) or null if it failed.
   async function readHandwriting(pages) {
-    setMyscriptState({ loading: true })
+    setReadingState({ source: "draw", loading: true })
     try {
       const response = await fetch("/api/ink/recognize", {
         method: "POST",
@@ -1117,10 +1332,11 @@ function AnswerArea({
             : data.detail || "Could not read your handwriting (HTTP " + response.status + ")."
         )
       }
-      setMyscriptState({ data })
+      const meta = data.requests ? `${data.requests} page${data.requests === 1 ? "" : "s"} read` : ""
+      setReadingState({ source: "draw", data: { ...data, meta } })
       return data
     } catch (error) {
-      setMyscriptState({ error: error.message || "Could not read your handwriting." })
+      setReadingState({ source: "draw", error: error.message || "Could not read your handwriting." })
       return null
     }
   }
@@ -1340,6 +1556,143 @@ function AnswerArea({
         />
       </div>
 
+      <div className={activeAnswerTab === "photo" ? "block" : "hidden"}>
+        <div className="rounded-[3px] border border-white/[0.06] bg-[#1a1714] p-5">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setScannerTask({ mode: "new" })}
+              disabled={locked || pagesUsed >= MAX_ANSWER_PAGES}
+              className="flex items-start gap-3 rounded-[3px] border border-[#9b673d]/50 bg-[#c8864a]/10 px-4 py-3 text-left transition-colors hover:border-[#c8864a]/70 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <ScanLine className="mt-0.5 size-5 shrink-0 text-[#dba476]" />
+              <span>
+                <span className="block text-[13px] font-semibold text-[#e8e4dc]">Scan with camera</span>
+                <span className="block text-[12px] text-[#8f8982]">
+                  Edges found and straightened automatically; pages become one PDF
+                </span>
+              </span>
+            </button>
+            <label
+              className={cn(
+                "flex items-start gap-3 rounded-[3px] border border-white/[0.08] px-4 py-3 text-left transition-colors hover:border-[#9b673d]/40",
+                locked || pagesUsed >= MAX_ANSWER_PAGES ? "pointer-events-none opacity-50" : "cursor-pointer"
+              )}
+            >
+              <input
+                type="file"
+                multiple
+                accept={UPLOAD_ACCEPT}
+                className="sr-only"
+                disabled={locked || pagesUsed >= MAX_ANSWER_PAGES}
+                onChange={(event) => {
+                  addUploads(event.target.files)
+                  event.target.value = ""
+                }}
+              />
+              <Upload className="mt-0.5 size-5 shrink-0 text-[#dba476]" />
+              <span>
+                <span className="block text-[13px] font-semibold text-[#e8e4dc]">Upload files</span>
+                <span className="block text-[12px] text-[#8f8982]">JPG, PNG, WEBP or PDF · 15 MB each</span>
+              </span>
+            </label>
+          </div>
+
+          <p className="mt-3 text-[11px] text-[#6f6861]">
+            {pagesUsed} of {MAX_ANSWER_PAGES} pages used
+          </p>
+
+          {scans.length > 0 && (
+            <section className="mt-4">
+              <div className="mb-2 flex items-baseline justify-between gap-3">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#dba476]">
+                  Scanned pages · {scans.length}
+                </p>
+                <p className="text-[11px] text-[#6f6861]">Sent in this order as one PDF</p>
+              </div>
+              <ol className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                {scans.map((page, index) => (
+                  <li key={page.id} className="overflow-hidden rounded-[3px] border border-white/[0.08] bg-[#120f0d]">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewIndex(index)}
+                      className="relative block w-full bg-white"
+                      style={{ aspectRatio: `${page.width} / ${page.height}` }}
+                      aria-label={`View page ${index + 1}`}
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={page.resultUrl} alt={`Scanned page ${index + 1}`} className="absolute inset-0 h-full w-full object-contain" />
+                      <span className="absolute left-1.5 top-1.5 rounded-[2px] bg-black/75 px-1.5 py-0.5 text-[11px] font-semibold text-white">
+                        {index + 1}
+                      </span>
+                    </button>
+                    <div className="flex items-center justify-between gap-0.5 border-t border-white/[0.06] p-1">
+                      <ScanAction label="Move earlier" icon={ChevronLeft} disabled={locked || index === 0} onClick={() => moveScan(index, -1)} />
+                      <ScanAction label="Move later" icon={ChevronRight} disabled={locked || index === scans.length - 1} onClick={() => moveScan(index, 1)} />
+                      <ScanAction label="Adjust crop" icon={Crop} disabled={locked} onClick={() => setScannerTask({ mode: "edit", page })} />
+                      <ScanAction label="Retake" icon={RotateCcw} disabled={locked} onClick={() => setScannerTask({ mode: "retake", page })} />
+                      <ScanAction label="Remove page" icon={Trash2} disabled={locked} onClick={() => removeScan(page.id)} />
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
+
+          {uploads.length > 0 && (
+            <section className="mt-4">
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#dba476]">Uploaded files</p>
+              <ul className="grid gap-2">
+                {uploads.map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex items-center gap-3 rounded-[3px] border border-white/[0.06] px-3 py-2 text-[12px] text-[#9b8f84]"
+                  >
+                    {item.previewUrl ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={item.previewUrl} alt="" className="size-10 shrink-0 rounded-[2px] object-cover" />
+                    ) : (
+                      <span className="flex size-10 shrink-0 items-center justify-center rounded-[2px] border border-white/[0.08] text-[10px] font-semibold text-[#8f8982]">
+                        PDF
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1 truncate">{item.file.name}</span>
+                    <span className="shrink-0 text-[#4f4a45]">{formatBytes(item.file.size)}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${item.file.name}`}
+                      onClick={() => removeUpload(item.id)}
+                      disabled={locked}
+                      className="shrink-0 text-[#6f6861] transition-colors hover:text-[#e8e4dc] disabled:pointer-events-none disabled:opacity-50"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      </div>
+
+      {scannerTask && (
+        <DocumentScanner
+          key={`${scannerTask.mode}-${scannerTask.page?.id || "new"}`}
+          task={scannerTask}
+          maxPages={Math.max(1, MAX_ANSWER_PAGES - pagesUsed)}
+          onComplete={handleScannerComplete}
+          onClose={() => setScannerTask(null)}
+        />
+      )}
+      {previewIndex !== null && scans[previewIndex] && (
+        <ScanPreview
+          pages={scans}
+          index={previewIndex}
+          onIndex={setPreviewIndex}
+          onClose={() => setPreviewIndex(null)}
+        />
+      )}
+
       <div className="mt-5 flex justify-end gap-3">
         {canMoveNext && (
           <button
@@ -1380,7 +1733,9 @@ function AnswerArea({
         </button>
       </div>
 
-      {activeAnswerTab === "draw" && <MyScriptResultCard state={myscriptState} onRetry={submitAnswer} />}
+      {readingState?.source === activeAnswerTab && (
+        <ReadingCard state={readingState} onRetry={readingState.error ? submitAnswer : null} />
+      )}
 
       {(markingError || markingResult) && (
         <>
