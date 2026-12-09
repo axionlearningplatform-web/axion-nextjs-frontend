@@ -11,9 +11,6 @@ import {
   ArrowRight,
   Bookmark,
   Check,
-  ChevronLeft,
-  ChevronRight,
-  FileText,
   Keyboard,
   Lightbulb,
   Loader2,
@@ -33,6 +30,65 @@ const QUESTIONS_API_URL = "/api/questions/"
 const TAGS_API_URL = "/api/questions/tags/"
 const STORAGE_PREFIX = "axon-daily-practice"
 const AMBER = "#c8864a"
+
+// Handwritten answers: MyScript reads the canvas strokes (/api/ink/recognize),
+// and its transcript is what the OpenAI marking model marks. This card shows
+// the student exactly what was read, above the marking result.
+function MyScriptResultCard({ state, onRetry }) {
+  if (!state) return null
+  const writtenPages = state.data ? state.data.pages.filter((page) => !page.empty) : []
+  return (
+    <div className="mt-5 rounded-[3px] border border-white/[0.06] bg-[#1a1714] p-5">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#dba476]">Your handwriting, as read</p>
+        {state.data && (
+          <p className="text-[12px] text-[#6f6861]">
+            {state.data.requests} request{state.data.requests === 1 ? "" : "s"} used · {state.data.ms} ms
+          </p>
+        )}
+      </div>
+      {state.loading && (
+        <p className="mt-4 inline-flex items-center gap-2 text-[13px] text-[#9b8f84]">
+          <Loader2 className="size-4 animate-spin" />
+          Reading your handwriting...
+        </p>
+      )}
+      {state.error && (
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <p className="flex-1 text-[13px] text-[#d99658]">{state.error}</p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="h-8 rounded-[3px] border border-white/[0.08] px-3 text-[11px] text-[#9b8f84] hover:text-[#dba476]"
+          >
+            Try again
+          </button>
+        </div>
+      )}
+      {state.data && (
+        <div className="mt-4 grid gap-4">
+          {writtenPages.length === 0 && (
+            <p className="text-[13px] text-[#9b8f84]">Nothing written on the canvas yet.</p>
+          )}
+          {writtenPages.map((page) => (
+            <div key={page.index} className="grid gap-2">
+              {state.data.pages.length > 1 && (
+                <p className="text-[10px] uppercase tracking-[0.14em] text-[#6f6861]">Page {page.index + 1}</p>
+              )}
+              {page.blocks.length === 0 && <p className="text-[13px] text-[#9b8f84]">No text or maths recognised.</p>}
+              {/* Each label is exactly the text the marking model receives (maths already in $...$). */}
+              {page.blocks.map((block, i) => (
+                <MarkdownMath key={i} className="text-[15px] leading-relaxed text-[#e8e4dc] [&_p]:my-0">
+                  {block.label}
+                </MarkdownMath>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 
 const sections = [
   { id: "year", label: "Year" },
@@ -197,19 +253,6 @@ function formatTimer(seconds) {
   return `${minutes}:${String(remainder).padStart(2, "0")}`
 }
 
-function readFileAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve({
-      name: file.name,
-      mime_type: file.type || "application/octet-stream",
-      data_url: reader.result,
-    })
-    reader.onerror = () => reject(reader.error)
-    reader.readAsDataURL(file)
-  })
-}
-
 async function parseJsonResponse(response) {
   const text = await response.text()
   if (!text) return {}
@@ -297,8 +340,10 @@ export function MarkdownMath({ children, className }) {
   )
 }
 
+// Short inline text with maths in $...$ (remark-math renders $...$ directly;
+// converting to \( \) made Markdown print the brackets literally).
 function TagWithLatex({ name, className }) {
-  const prepared = String(name || "").replace(/\$([^$]+)\$/g, (_, expr) => `\\(${expr}\\)`)
+  const prepared = String(name || "")
 
   return (
     <span className={cn("inline", className)}>
@@ -327,7 +372,7 @@ function prepareMistakeLatex(value) {
 
 function looksLikeMathExcerpt(value) {
   const raw = String(value || "")
-  return /\\|[=^_√∫Σπ]|(?:\b(?:sin|cos|tan|cis|log|ln)\b)|(?:\d+\s*[+\-*/]\s*\d+)/i.test(raw)
+  return /\$|\\|[=^_√∫Σπ]|(?:\b(?:sin|cos|tan|cis|log|ln)\b)|(?:\d+\s*[+\-*/]\s*\d+)/i.test(raw)
 }
 
 function normaliseSillyMistake(item, index) {
@@ -933,95 +978,6 @@ function McqResultCard({ result }) {
   )
 }
 
-function SubmittedFilePreview({ files, submissionType = "photo" }) {
-  const imageFiles = files.filter((file) => file.mime_type?.startsWith("image/"))
-  const pdfFiles = files.filter((file) => file.mime_type === "application/pdf" || file.name?.toLowerCase().endsWith(".pdf"))
-  const [activeIndex, setActiveIndex] = useState(0)
-  const displayIndex = Math.min(activeIndex, Math.max(imageFiles.length - 1, 0))
-  const activeImage = imageFiles[displayIndex]
-  const typeLabel = titleCase(submissionType === "file" ? "File" : submissionType)
-  const pageLabel = imageFiles.length > 1 ? `Page ${displayIndex + 1} / ${imageFiles.length}` : ""
-  const metadata = [typeLabel, pageLabel].filter(Boolean).join(" · ")
-
-  if (!imageFiles.length && !pdfFiles.length) return null
-
-  return (
-    <section className="mb-4 rounded-[6px] border border-[#4a3328]/50 bg-[#141210] p-5">
-      <div className="mb-3 flex items-center justify-between gap-4">
-        <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#8f8982]">
-          Your Submission
-        </p>
-        {metadata && (
-          <p className="shrink-0 text-[11px] text-[#5f5953]">
-            {metadata}
-          </p>
-        )}
-      </div>
-      {activeImage && (
-        <div className="rounded-[4px] border border-[#2a2420] bg-[#0f0d0c] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.04)]">
-          <div className="group relative overflow-hidden rounded-t-[4px]">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={activeImage.data_url}
-              alt={activeImage.name || "Submitted work"}
-              className="max-h-[380px] w-full object-contain"
-            />
-            {imageFiles.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  className="absolute left-3 top-1/2 flex size-9 -translate-y-1/2 items-center justify-center rounded-full border border-[#3b2a22]/70 bg-[#0f0d0c]/80 text-[#d99658] opacity-0 transition-opacity group-hover:opacity-100 disabled:opacity-0"
-                  onClick={() => setActiveIndex((index) => Math.max(0, index - 1))}
-                  disabled={displayIndex === 0}
-                  aria-label="Previous submission image"
-                >
-                  <ChevronLeft className="size-4" />
-                </button>
-                <button
-                  type="button"
-                  className="absolute right-3 top-1/2 flex size-9 -translate-y-1/2 items-center justify-center rounded-full border border-[#3b2a22]/70 bg-[#0f0d0c]/80 text-[#d99658] opacity-0 transition-opacity group-hover:opacity-100 disabled:opacity-0"
-                  onClick={() => setActiveIndex((index) => Math.min(imageFiles.length - 1, index + 1))}
-                  disabled={displayIndex >= imageFiles.length - 1}
-                  aria-label="Next submission image"
-                >
-                  <ChevronRight className="size-4" />
-                </button>
-              </>
-            )}
-          </div>
-          <p className="truncate border-t border-[#1f1c1a] px-2 py-1.5 text-[11px] text-[#4f4a45]">
-            {activeImage.name || "Submitted image"}
-          </p>
-        </div>
-      )}
-      {pdfFiles.length > 0 && (
-        <div className="mt-3 grid gap-2">
-          {pdfFiles.map((file, index) => (
-            <div
-              key={`${file.name}-${index}`}
-              className="flex items-center gap-3 rounded-[3px] border border-[#2d2926] bg-[#111009] px-4 py-3"
-            >
-              <FileText className="size-4 shrink-0 text-[#8f8982]" />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px] text-[#b7aca1]">{file.name || "submission.pdf"}</p>
-                <p className="mt-0.5 text-[11px] text-[#4f4a45]">{file.mime_type || "application/pdf"}</p>
-              </div>
-              <a
-                href={file.data_url}
-                target="_blank"
-                rel="noreferrer"
-                className="shrink-0 text-[12px] text-[#dba476] underline-offset-2 hover:text-[#f0c99e] hover:underline"
-              >
-                Open
-              </a>
-            </div>
-          ))}
-        </div>
-      )}
-    </section>
-  )
-}
-
 function AnswerArea({
   betaSampleRevealed,
   markingDisabled,
@@ -1040,20 +996,20 @@ function AnswerArea({
 }) {
   const [activeTab, setActiveTab] = useState("type")
   const [typedAnswer, setTypedAnswer] = useState("")
-  const [files, setFiles] = useState([])
   const [submitted, setSubmitted] = useState(false)
   const [submittedTab, setSubmittedTab] = useState(null)
-  const [submittedFiles, setSubmittedFiles] = useState([])
   const [saveModalOpen, setSaveModalOpen] = useState(false)
   const [saveFavouriteNotice, setSaveFavouriteNotice] = useState("")
   const [savingFavourite, setSavingFavourite] = useState(false)
   const [favouriteOverride, setFavouriteOverride] = useState(null)
   const handwritingRef = useRef(null)
+  const [myscriptState, setMyscriptState] = useState(null)
   const isMcq = question?.question_type === "mcq"
   const locked = submitted && !markingDisabled
   const canMoveNext = Boolean((markingResult || betaSampleRevealed) && !markingLoading)
-  const answerTabs = markingDisabled ? ["type", "draw"] : ["type", "draw", "photo"]
-  const activeAnswerTab = markingDisabled && activeTab === "photo" ? "type" : activeTab
+  const answerTabs = ["type", "draw"]
+  const activeAnswerTab = activeTab
+  const readingHandwriting = Boolean(myscriptState?.loading)
   const favouriteStatusUrl =
     canMoveNext && questionId ? `${QUESTIONS_API_URL}favourites/${questionId}/exists/` : null
   const {
@@ -1075,17 +1031,6 @@ function AnswerArea({
     // Intentionally only runs when activeTab changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab])
-
-  async function addFiles(fileList) {
-    if (locked) return
-    const nextFiles = await Promise.all(Array.from(fileList || []).map(readFileAsDataUrl))
-    setFiles((current) => [...current, ...nextFiles])
-  }
-
-  function removeFile(index) {
-    if (locked) return
-    setFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))
-  }
 
   async function submitAnswer() {
     if (canMoveNext) {
@@ -1109,43 +1054,75 @@ function AnswerArea({
       onBetaReveal?.()
       return
     }
-    setSubmitted(true)
-    setSubmittedTab(activeAnswerTab)
-    if (activeAnswerTab === "draw" && handwritingRef.current) {
-      const exportPayload = await handwritingRef.current.exportAnswer()
-      setSubmittedFiles([])
-      const formData = new FormData()
-      formData.append("submission_type", "draw")
-      formData.append("stroke_data", JSON.stringify(exportPayload.stroke_data || {}))
-      formData.append("page_metadata", JSON.stringify(
-        exportPayload.pages.map(({ blob, ...metadata }) => metadata)
-      ))
-      exportPayload.pages.forEach((page) => {
-        formData.append("files", page.blob, page.filename)
-      })
+
+    if (activeAnswerTab === "draw") {
+      if (!handwritingRef.current) return
+      const { stroke_data: strokeData } = await handwritingRef.current.exportAnswer()
+      if (!strokeDataHasInk(strokeData)) {
+        setMyscriptState({ error: "Nothing is written on the canvas yet." })
+        return
+      }
+      setSubmitted(true)
+      setSubmittedTab("draw")
+      // 1. MyScript reads the strokes. 2. The transcript is marked by the AI.
+      const reading = await readHandwriting(strokeData.pages)
+      if (!reading) {
+        setSubmitted(false)
+        return
+      }
+      if (!reading.transcript) {
+        setSubmitted(false)
+        setMyscriptState({
+          data: reading,
+          error: "No text or maths could be read from the canvas. Check your writing and submit again.",
+        })
+        return
+      }
       onSubmit({
-        formData,
         submission_type: "draw",
+        response_text: reading.transcript,
+        stroke_data: await exportStrokeDataForStorage(strokeData),
       })
       return
     }
 
-    if (activeAnswerTab === "type") {
-      setSubmittedFiles([])
-      onSubmit({
-        submission_type: "text",
-        files: [{
-          name: "typed-answer.txt",
-          mime_type: "text/plain",
-          data_url: typedAnswer.trim(),
-          text: typedAnswer.trim(),
-        }],
-      })
-      return
-    }
+    const text = typedAnswer.trim()
+    if (!text) return
+    setSubmitted(true)
+    setSubmittedTab("type")
+    setMyscriptState(null)
+    onSubmit({ submission_type: "text", response_text: text })
+  }
 
-    setSubmittedFiles(files)
-    onSubmit({ submission_type: "file", files })
+  // Send the canvas strokes to MyScript (via our server route). Returns the
+  // reading ({ pages, transcript, ... }) or null if it failed.
+  async function readHandwriting(pages) {
+    setMyscriptState({ loading: true })
+    try {
+      const response = await fetch("/api/ink/recognize", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          pages: (pages || []).map((page) => ({
+            strokes: (page.strokes || []).map(({ id, tool, points }) => ({ id, tool, points })),
+          })),
+        }),
+      })
+      const data = await parseJsonResponse(response)
+      if (!response.ok) {
+        throw new Error(
+          data.code === "not.configured"
+            ? "Handwriting reading is not set up: add MYSCRIPT_APPLICATION_KEY and MYSCRIPT_HMAC_KEY to .env.local and restart the dev server."
+            : data.detail || "Could not read your handwriting (HTTP " + response.status + ")."
+        )
+      }
+      setMyscriptState({ data })
+      return data
+    } catch (error) {
+      setMyscriptState({ error: error.message || "Could not read your handwriting." })
+      return null
+    }
   }
 
   async function openSaveModal() {
@@ -1363,50 +1340,6 @@ function AnswerArea({
         />
       </div>
 
-      <div className={activeAnswerTab === "photo" && !markingDisabled ? "block" : "hidden"}>
-        <div className="rounded-[3px] border border-white/[0.06] bg-[#1a1714] p-5">
-          <label className={cn(
-            "flex min-h-36 flex-col items-center justify-center rounded-[3px] border border-dashed border-white/[0.09] px-4 py-8 text-center text-[13px] tracking-[0.04em] text-[#6f6861] transition-colors hover:border-[#9b673d]/45 hover:text-[#dba476]",
-            locked ? "pointer-events-none opacity-70" : "cursor-pointer"
-          )}>
-            <input
-              type="file"
-              multiple
-              accept="image/*,.heic,.heif,.pdf,application/pdf"
-              className="sr-only"
-              onChange={(event) => {
-                addFiles(event.target.files)
-                event.target.value = ""
-              }}
-            />
-            Upload images or PDFs of your working
-            <span className="mt-2 text-[11px] text-[#4f4a45]">JPG, PNG, HEIC, PDF</span>
-          </label>
-          {files.length > 0 && (
-            <div className="mt-4 grid gap-2">
-              {files.map((file, index) => (
-                <div
-                  key={`${file.name}-${index}`}
-                  className="flex items-center gap-3 rounded-[3px] border border-white/[0.06] px-3 py-2 text-[12px] text-[#9b8f84]"
-                >
-                  <span className="min-w-0 flex-1 truncate">{file.name}</span>
-                  <span className="shrink-0 text-[#4f4a45]">{file.mime_type || "file"}</span>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${file.name}`}
-                    onClick={() => removeFile(index)}
-                    disabled={locked}
-                    className="shrink-0 text-[#6f6861] transition-colors hover:text-[#e8e4dc] disabled:pointer-events-none disabled:opacity-50"
-                  >
-                    <X className="size-4" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
       <div className="mt-5 flex justify-end gap-3">
         {canMoveNext && (
           <button
@@ -1428,21 +1361,30 @@ function AnswerArea({
         )}
         <button
           type="button"
-          disabled={markingLoading || (submitted && !canMoveNext)}
+          disabled={markingLoading || readingHandwriting || (submitted && !canMoveNext)}
           onClick={submitAnswer}
           className="inline-flex h-11 items-center justify-center gap-3 rounded-[2px] border border-[#9b673d]/42 bg-[#c8864a]/12 px-7 text-[12px] font-medium tracking-[0.06em] text-[#dba476] transition-colors hover:border-[#c8864a]/62 hover:bg-[#c8864a]/18 hover:text-[#efbd94] disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {markingLoading ? "Marking..." : canMoveNext ? "Next Question" : "Submit Answer"}
-          {markingLoading ? <Loader2 className="size-[18px] animate-spin" /> : <ArrowRight className="size-[18px]" />}
+          {readingHandwriting
+            ? "Reading..."
+            : markingLoading
+              ? "Marking..."
+              : canMoveNext
+                ? "Next Question"
+                : "Submit Answer"}
+          {markingLoading || readingHandwriting ? (
+            <Loader2 className="size-[18px] animate-spin" />
+          ) : (
+            <ArrowRight className="size-[18px]" />
+          )}
         </button>
       </div>
+
+      {activeAnswerTab === "draw" && <MyScriptResultCard state={myscriptState} onRetry={submitAnswer} />}
 
       {(markingError || markingResult) && (
         <>
           <div className="mt-5 rounded-[3px] border border-white/[0.06] bg-[#1a1714] p-5">
-            {markingResult && submittedTab === "photo" && submittedFiles.length > 0 && (
-              <SubmittedFilePreview files={submittedFiles} submissionType={submittedTab} />
-            )}
             {markingError && (
               <div className="flex items-center gap-4">
                 <p className="flex-1 text-[13px] text-[#d99658]">{markingError}</p>
@@ -1484,20 +1426,10 @@ function AnswerArea({
                     )}
                   </div>
                 )}
-                {markingResult?.ocr_empty && (
+                {markingResult?.response_empty && (
                   <div className="rounded-[3px] border border-[#d99658]/25 bg-[#d99658]/8 p-5">
                     <p className="text-[13px] text-[#d99658]">
-                      No handwriting detected - your canvas may have been blank. Try resubmitting or switch to the Photo tab.
-                    </p>
-                  </div>
-                )}
-                {markingResult?.ocr_failed && (
-                  <div className="rounded-[3px] border border-[#d99658]/25 bg-[#d99658]/8 p-5">
-                    <p className="text-[13px] font-semibold text-[#d99658]">
-                      Handwriting not recognised
-                    </p>
-                    <p className="mt-1 text-[13px] text-[#9b8f84]">
-                      Your working was received but couldn&apos;t be read clearly. Try resubmitting, or switch to the Photo tab for a clearer image.
+                      No answer was detected, so nothing was marked. Write or type your working and submit again.
                     </p>
                   </div>
                 )}
@@ -1536,12 +1468,12 @@ function AnswerArea({
                         )}
                         {successFeedback && (
                           <p className="rounded-[3px] border border-white/[0.05] bg-[#120f0d] px-3 py-2 text-[13px] leading-relaxed text-[#b7aca1]">
-                            {successFeedback}
+                            <TagWithLatex name={successFeedback} />
                           </p>
                         )}
 
                         {criteriaFeedback ? (
-                          <p className="text-[13px] leading-relaxed text-[#9b8f84]">{criteriaFeedback}</p>
+                          <p className="text-[13px] leading-relaxed text-[#9b8f84]"><TagWithLatex name={criteriaFeedback} /></p>
                         ) : hasSilly && (
                           <div className="rounded-[4px] border border-[#c8864a]/20 bg-[#c8864a]/[0.06]">
                             <p className="border-b border-[#c8864a]/15 px-3 py-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#c8864a]">
@@ -1561,14 +1493,7 @@ function AnswerArea({
                                   </span>
                                   <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-2 text-[12px]">
-                                      {item.score !== null ? (
-                                        <TagWithLatex
-                                          name={item.label}
-                                          className="font-semibold text-[#dba476]"
-                                        />
-                                      ) : (
-                                        <span className="font-semibold text-[#dba476]">{item.label}</span>
-                                      )}
+                                      <TagWithLatex name={item.label} className="font-semibold text-[#dba476]" />
                                       {item.score !== null && (
                                         <span className="text-[#5b5048]">
                                           {item.score}/{item.maxScore}
@@ -1576,7 +1501,7 @@ function AnswerArea({
                                       )}
                                     </div>
                                     <p className="mt-0.5 text-[12px] leading-relaxed text-[#9b8f84]">
-                                      {item.description}
+                                      <TagWithLatex name={item.description} />
                                     </p>
                                     {item.latex && (
                                       item.latexIsMath ? (
@@ -1648,7 +1573,7 @@ function AnswerArea({
                                   </div>
                                   {item.description && (
                                     <p className="mt-1 pl-4 text-[12px] leading-relaxed text-[#9b6f6f]">
-                                      {item.description}
+                                      <TagWithLatex name={item.description} />
                                     </p>
                                   )}
                                   {item.latex && (
@@ -2218,17 +2143,15 @@ export default function DailyPracticePage() {
     setMarkingError("")
     setMarkingResult(null)
     try {
-      const isMultipart = payload?.formData instanceof FormData
-      const response = await fetch(`${QUESTIONS_API_URL}${question.id}/${isMultipart ? "mark/upload/" : "mark/"}`, {
+      // payload: { submission_type: "text" | "draw", response_text, stroke_data? }
+      const response = await fetch(`${QUESTIONS_API_URL}${question.id}/mark/`, {
         method: "POST",
         credentials: "include",
-        headers: isMultipart
-          ? { Accept: "application/json" }
-          : {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-            },
-        body: isMultipart ? payload.formData : JSON.stringify(payload),
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(payload),
       })
       const data = await parseJsonResponse(response)
       if (!response.ok) {

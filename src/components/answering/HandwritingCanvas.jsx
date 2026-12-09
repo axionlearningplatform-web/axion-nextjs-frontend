@@ -43,7 +43,7 @@ import {
 import PageNavigator from "@/components/answering/PageNavigator"
 import PencilToolbar from "@/components/answering/PencilToolbar"
 import { createId } from "@/lib/utils"
-import { exportHandwrittenAnswer } from "@/services/handwriting/answer_export"
+import { buildStrokeData } from "@/services/handwriting/answer_export"
 import {
   splitStrokeByEraserPath,
   strokeHitBySegment,
@@ -1119,13 +1119,12 @@ const HandwritingCanvas = forwardRef(function HandwritingCanvas(
   // ─────────────────────────────────────────────────────────────────────────
   // Export
   // ─────────────────────────────────────────────────────────────────────────
+  // Plain stroke data for MyScript and for storage (no rendered images).
   async function submit() {
-    const payload = await exportHandwrittenAnswer({
-      questionId,
-      pages: pagesRef.current,
-      width: PAGE_WIDTH,
-      height: PAGE_HEIGHT,
-    })
+    const payload = {
+      question_id: questionId,
+      stroke_data: buildStrokeData({ pages: pagesRef.current, width: PAGE_WIDTH, height: PAGE_HEIGHT }),
+    }
     onSubmit?.(payload)
     return payload
   }

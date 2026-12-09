@@ -70,7 +70,7 @@ function prepareMistakeLatex(value) {
 
 function looksLikeMathExcerpt(value) {
   const raw = String(value || "")
-  return /\\|[=^_√∫Σπ]|(?:\b(?:sin|cos|tan|cis|log|ln)\b)|(?:\d+\s*[+\-*/]\s*\d+)/i.test(raw)
+  return /\$|\\|[=^_√∫Σπ]|(?:\b(?:sin|cos|tan|cis|log|ln)\b)|(?:\d+\s*[+\-*/]\s*\d+)/i.test(raw)
 }
 
 function normaliseSillyMistake(item, index) {
