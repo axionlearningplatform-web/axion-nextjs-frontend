@@ -9,18 +9,28 @@
 // their last word, everything before it is already written; only the last piece
 // is left, and that is done before the pause that ends the turn is over.
 //
+// Every pause is probed as early as possible (EARLY_SILENCE_MS after the last sound):
+//   - the open piece is transcribed straight away (provisionally: if they carry on it is
+//     taken back; if they stay quiet it becomes final with no second transcription)
+//   - an end-of-turn model (Smart Turn v3, on-device, ~8 s of audio -> probability that
+//     the student has finished) scores the whole turn so far, from its sound (intonation,
+//     rhythm) and words together
+// The probability decides how long a pause ends the turn, and whether a pause is worth
+// drafting a reply for. Without the model (still loading, unsupported), the words
+// alone decide, as before.
+//
 // Events:
-//   onPause({ text })   the student paused and everything so far is transcribed:
+//   onPause({ text, completion })   the student paused, everything so far is transcribed,
+//                       and it may be the end (completion = probability, or null):
 //                       the tutor can start drafting a reply (they may carry on)
 //   onSpeech()          they started talking again after a pause
-//   onTurnEnd({ text, reason })  the turn is over (a long enough pause, a tap, or the time limit)
+//   onTurnEnd({ text, reason, silenceMs })  the turn is over (a long enough pause, a tap, or the
+//                       time limit); silenceMs = how long they have been quiet
 //   onResume()          after the turn ended, they started talking again (before the
 //                       tutor's voice): the turn can be continued with resumeTurn()
 //   onUpdate({ text, level, speaking, heard, remainingMs })   for the screen
 //
-// The pause that ends a turn depends on what was said: a sentence that trails off
-// ("...and", "so the", "equals", "um") gets longer to carry on. All timing is
-// measured in audio time (samples), not timers, so it cannot drift.
+// All timing is measured in audio time (samples), not timers, so it cannot drift.
 
 import { getLocalSpeech } from "./localSpeech"
 
@@ -36,8 +46,27 @@ const MIN_VOICED_MS = 100 // shorter pieces are clicks or breaths: not transcrib
 const MAX_PIECE_MS = 15000 // a piece is cut at the next dip after this (Moonshine works best on short pieces)
 const HARD_PIECE_MS = 20000
 const MIN_SPEECH_MS = 240 // total voice before a pause can end the turn
-const END_SILENCE_MS = 700
-const END_SILENCE_UNFINISHED_MS = 1500
+const EARLY_SILENCE_MS = 100 // a pause is probed this soon (transcript + end-of-turn model)
+const TURN_AUDIO_MS = 8000 // the end-of-turn model hears the last 8 s of the turn
+const RECORDING_SPARE_MS = 5000 // the turn recording may run this far past the time limit (resumed turns)
+// How long a pause ends the turn. Nothing is said until the reply's voice is ready
+// (~1 s later), and the turn is taken back if the student carries on before then, so
+// the pause mainly decides when a ready reply may start: never over a student who is
+// mid-thought.
+const END_SILENCE_MS = 700 // no end-of-turn model: words alone
+const END_SILENCE_UNFINISHED_MS = 1500 // trailing "...and", "so the", "equals", "um", a comma
+const END_SILENCE_LIKELY_MS = 500 // model: finished (p >= LIKELY_END)
+const END_SILENCE_MAYBE_MS = 900 // model: unsure
+const END_SILENCE_UNLIKELY_MS = 1600 // model: mid-thought (p < UNLIKELY_END)
+const END_SILENCE_MID_SENTENCE_MS = 2500 // model mid-thought AND the words trail off ("...the temperature,")
+const LIKELY_END = 0.7
+const UNLIKELY_END = 0.3
+// When a pause is worth reasoning about (a model call, wasted if they carry on with new
+// content): at once if it sounds like the end, otherwise only once it has lasted a while.
+const DRAFT_NOW_COMPLETION = 0.5
+const DRAFT_SOON_COMPLETION = 0.15
+const DRAFT_SOON_SILENCE_MS = 350
+const LATE_DRAFT_SILENCE_MS = 600
 const RESUMED_EXTRA_MS = 250 // after carrying on once, they get a little longer (a false end only costs an "mm-hm")
 const RESUME_ONSET_MS = 240 // after the turn: this much voice in a row = carrying on (not a cough)
 // Live captions: while a piece is still being spoken, what has been said of it so far is
@@ -83,15 +112,28 @@ export function streamTranscriberSupport() {
   return { supported: supported && !insecure, insecure }
 }
 
-// How long a pause ends the turn, given what has been said so far (ms).
-export function endSilenceMs(text, { resumed = false } = {}) {
+// Moonshine often puts a full stop at the end of every piece, so a full stop
+// means little; a trailing word or comma clearly means "not finished".
+export function soundsUnfinished(text) {
   const trimmed = String(text || "").trim()
   const words = trimmed.toLowerCase().replace(/[’]/g, "'").match(/[a-z0-9']+/g) || []
   const last = words[words.length - 1] || ""
-  // Moonshine often puts a full stop at the end of every piece, so a full stop
-  // means little; a trailing word or comma clearly means "not finished".
-  const unfinished = CONTINUES.has(last) || /[,:;\-–—]$/.test(trimmed)
-  return (unfinished ? END_SILENCE_UNFINISHED_MS : END_SILENCE_MS) + (resumed ? RESUMED_EXTRA_MS : 0)
+  // "...that's it", "that's all", "I think": a closing phrase, not a trailing "...and it"
+  if (/\b(that'?s (it|all)|i (think|guess)( so)?)$/.test(words.join(" "))) return false
+  return CONTINUES.has(last) || /[,:;\-–—]$/.test(trimmed)
+}
+
+// How long a pause ends the turn (ms), given what has been said so far and the
+// end-of-turn model's probability that they have finished (null: no model).
+export function endSilenceMs(text, { resumed = false, completion = null } = {}) {
+  const unfinished = soundsUnfinished(text)
+  let ms
+  if (completion === null || completion === undefined) ms = unfinished ? END_SILENCE_UNFINISHED_MS : END_SILENCE_MS
+  else if (completion < UNLIKELY_END) ms = unfinished ? END_SILENCE_MID_SENTENCE_MS : END_SILENCE_UNLIKELY_MS
+  else if (unfinished) ms = END_SILENCE_UNFINISHED_MS // the words outweigh a confident model
+  else if (completion >= LIKELY_END) ms = END_SILENCE_LIKELY_MS
+  else ms = END_SILENCE_MAYBE_MS
+  return ms + (resumed ? RESUMED_EXTRA_MS : 0)
 }
 
 function joinText(parts) {
@@ -110,7 +152,16 @@ function quietTail(samples) {
 }
 
 export class StreamTranscriber {
-  constructor({ maxTurnSeconds = 60, speech = getLocalSpeech(), onUpdate, onPause, onSpeech, onTurnEnd, onResume, onError }) {
+  // draftPolicy: when a pause is worth a candidate reply (defaults above; the realtime-mini
+  // pipeline is stricter, since each of its candidates also makes audio).
+  constructor({ maxTurnSeconds = 60, speech = getLocalSpeech(), draftPolicy = {}, onUpdate, onPause, onSpeech, onTurnEnd, onResume, onError }) {
+    this.draftPolicy = {
+      nowCompletion: DRAFT_NOW_COMPLETION,
+      soonCompletion: DRAFT_SOON_COMPLETION,
+      soonSilenceMs: DRAFT_SOON_SILENCE_MS,
+      lateSilenceMs: LATE_DRAFT_SILENCE_MS,
+      ...draftPolicy,
+    }
     this.speech = speech
     this.maxTurnMs = Math.max(5, Number(maxTurnSeconds) || 60) * 1000
     this.onUpdate = onUpdate || (() => {})
@@ -137,8 +188,14 @@ export class StreamTranscriber {
 
   resetTurn() {
     this.turnId += 1
-    this.pieces = [] // { text, done } in spoken order
-    this.piece = null // the piece being recorded: { frames, voicedMs, silentMs, ms, interim, interimAt }
+    this.pieces = [] // { text, done, interim } in spoken order
+    // the piece being recorded: { frames, voicedMs, silentMs, ms, interim, interimAt, entry }
+    // (entry: its provisional transcript, made at the start of a pause)
+    this.piece = null
+    this.turnAudio = [] // the turn's last TURN_AUDIO_MS, for the end-of-turn model
+    this.recording = [] // the whole turn, for the cleaner transcript shown afterwards (Parakeet)
+    this.completion = null // end-of-turn probability at the latest pause (null: unknown)
+    this.probe = null // the latest pause's end-of-turn check: { id, done }
     this.speechMs = 0
     this.silenceMs = 0
     this.turnMs = 0
@@ -148,6 +205,11 @@ export class StreamTranscriber {
     this.ending = null
   }
 
+  // Talking right now (a piece is open and not in a pause).
+  get talking() {
+    return Boolean(this.piece && !this.piece.entry)
+  }
+
   // ── set-up ─────────────────────────────────────────────────────────────────
 
   // First call from a tap (microphone permission + audio). The speech model loads meanwhile.
@@ -155,6 +217,7 @@ export class StreamTranscriber {
     if (this.closed) return false
     if (this.ready) return true
     this.speech.loadStt()
+    this.speech.loadTurnModel?.()
     if (!this.opening) this.opening = this.openOnce()
     try {
       await this.opening
@@ -195,6 +258,7 @@ export class StreamTranscriber {
   startTurn() {
     if (this.closed) return
     this.resetTurn()
+    this.recording = [...this.preroll] // a first word said straight away keeps its start
     this.mode = "listening"
     this.emitUpdate(0)
   }
@@ -206,6 +270,7 @@ export class StreamTranscriber {
     this.resumed = true
     this.ending = null
     this.silenceMs = 0
+    this.completion = null
     this.lastPauseText = null
     this.emitUpdate(0)
   }
@@ -224,7 +289,7 @@ export class StreamTranscriber {
     this.ending = null
   }
 
-  // Ignore the microphone for a moment (the tutor's short acknowledgement is playing).
+  // Ignore the microphone for a moment (the tail of the tutor's voice).
   suppress(ms) {
     this.suppressFrames = Math.max(this.suppressFrames, Math.ceil(ms / FRAME_MS))
   }
@@ -233,11 +298,23 @@ export class StreamTranscriber {
     return joinText(this.pieces.map((piece) => piece.text))
   }
 
+  // Everything heard this turn (16 kHz mono), for a second, more careful transcript.
+  turnRecording() {
+    const frames = this.recording
+    const out = new Float32Array(frames.reduce((sum, frame) => sum + frame.length, 0))
+    let offset = 0
+    for (const frame of frames) {
+      out.set(frame, offset)
+      offset += frame.length
+    }
+    return out
+  }
+
   // For the screen: finished text, plus live guesses for what is still being said.
   liveText() {
     return joinText([
       ...this.pieces.map((piece) => (piece.done ? piece.text : piece.interim)),
-      this.piece?.interim,
+      this.piece && !this.piece.entry ? this.piece.interim : "", // (in a pause it is already an entry)
     ])
   }
 
@@ -313,9 +390,9 @@ export class StreamTranscriber {
     if (rms < this.noiseFloor) this.noiseFloor = rms
     else this.noiseFloor = Math.min(MAX_NOISE_FLOOR, this.noiseFloor + (rms - this.noiseFloor) * 0.0005)
 
-    // While the tutor's acknowledgement plays, no new piece starts (its echo is not the
-    // student). The audio is still kept, so a student who starts talking over it keeps
-    // their first syllables (the piece starts with the last PRE_PAD_MS).
+    // Just after the tutor has spoken, no new piece starts (the tail of its voice in the
+    // room is not the student). The audio is still kept, so a student who starts talking
+    // at once keeps their first syllables (the piece starts with the last PRE_PAD_MS).
     const suppressed = this.suppressFrames > 0
     if (suppressed) this.suppressFrames -= 1
     const on = Math.max(0.004, this.noiseFloor * 3)
@@ -325,6 +402,9 @@ export class StreamTranscriber {
       this.keepPreroll(frame)
       return
     }
+    this.turnAudio.push(frame)
+    if (this.turnAudio.length * FRAME_MS > TURN_AUDIO_MS) this.turnAudio.shift()
+    if (this.recording.length * FRAME_MS < this.maxTurnMs + RECORDING_SPARE_MS) this.recording.push(frame)
 
     // Pieces of speech: open on a clear sound, close after a short pause.
     if (this.piece) {
@@ -334,15 +414,26 @@ export class StreamTranscriber {
       if (rms > off) {
         piece.voicedMs += FRAME_MS
         piece.silentMs = 0
+        if (piece.entry) this.retract(piece) // they carried on: the early transcript is taken back
       } else {
         piece.silentMs += FRAME_MS
       }
       const long = piece.ms >= MAX_PIECE_MS && rms <= on
       if (piece.silentMs >= CLOSE_SILENCE_MS || long || piece.ms >= HARD_PIECE_MS) this.closePiece()
-      else this.maybeGuess(piece)
+      else if (
+        piece.silentMs >= EARLY_SILENCE_MS &&
+        !piece.entry &&
+        piece.voicedMs >= MIN_VOICED_MS && // (a click or a breath is not a pause in speech)
+        this.mode === "listening"
+      ) {
+        this.probePause(piece)
+      }
+      else if (piece.silentMs === 0) this.maybeGuess(piece)
     } else if (rms > on && !suppressed) {
       this.piece = { frames: [...this.preroll, frame], voicedMs: FRAME_MS, silentMs: 0, ms: FRAME_MS, interim: "", interimAt: 0 }
       this.preroll = []
+      this.completion = null // the last pause was not the end
+      this.probe = null
       if (this.mode === "listening" && this.pieces.length) this.onSpeech()
     } else {
       this.keepPreroll(frame)
@@ -373,6 +464,7 @@ export class StreamTranscriber {
       this.finishTurn("time")
       return
     }
+    if (this.silenceMs >= this.draftPolicy.soonSilenceMs && !this.talking) this.maybePause()
     this.maybeEndTurn()
   }
 
@@ -381,11 +473,9 @@ export class StreamTranscriber {
     while (this.preroll.length * FRAME_MS > PRE_PAD_MS) this.preroll.shift()
   }
 
-  closePiece() {
-    const piece = this.piece
-    this.piece = null
-    if (!piece || piece.voicedMs < MIN_VOICED_MS) return
-    // Keep at most TAIL_MS of the real pause, then pad with quiet to TAIL_MS.
+  // The piece's audio as Moonshine gets it: at most TAIL_MS of the real pause, padded
+  // with quiet to TAIL_MS (Moonshine drops the last word without it).
+  pieceAudio(piece) {
     let frames = piece.frames
     const silentFrames = Math.round(piece.silentMs / FRAME_MS)
     const tailFrames = Math.round(TAIL_MS / FRAME_MS)
@@ -395,13 +485,17 @@ export class StreamTranscriber {
     const audio = new Float32Array(frames.length * FRAME + padSamples)
     frames.forEach((f, i) => audio.set(f, i * FRAME))
     if (padSamples) audio.set(quietTail(padSamples), frames.length * FRAME)
+    return audio
+  }
 
-    const entry = { text: "", done: false, interim: piece.interim, guessOf: piece }
+  // Transcribes a piece (in the background); its entry keeps its place in the answer.
+  transcribePiece(piece) {
+    const entry = { text: "", done: false, interim: piece.interim, guessOf: piece, voicedMs: piece.voicedMs, retracted: false }
     this.pieces.push(entry)
     const turnId = this.turnId
     this.busy += 1
     this.speech
-      .transcribe(audio)
+      .transcribe(this.pieceAudio(piece))
       .then(({ text }) => {
         entry.text = text
       })
@@ -412,15 +506,67 @@ export class StreamTranscriber {
         this.busy -= 1
         entry.done = true
         entry.guessOf = null
-        if (turnId !== this.turnId || this.closed) return
+        if (turnId !== this.turnId || this.closed || entry.retracted) return
         if (this.mode === "listening") this.emitUpdate(0)
+        this.afterTranscript()
+      })
+    return entry
+  }
+
+  // The start of a pause: transcribe the piece now (instead of when the pause has lasted
+  // CLOSE_SILENCE_MS) and ask the end-of-turn model whether they have finished.
+  probePause(piece) {
+    piece.entry = this.transcribePiece(piece)
+    this.checkTurnEnd()
+  }
+
+  // They carried on within the same piece: its early transcript no longer stands.
+  retract(piece) {
+    const entry = piece.entry
+    piece.entry = null
+    entry.retracted = true
+    this.pieces = this.pieces.filter((item) => item !== entry)
+    this.completion = null
+    this.probe = null
+    if (this.mode === "listening") this.onSpeech()
+  }
+
+  closePiece() {
+    const piece = this.piece
+    this.piece = null
+    if (!piece) return
+    if (piece.entry) {
+      // The early transcript heard all of this piece's speech (only quiet came after): it is final.
+      if (piece.entry.voicedMs === piece.voicedMs) return
+      this.retract(piece)
+    }
+    if (piece.voicedMs < MIN_VOICED_MS) return
+    this.transcribePiece(piece)
+  }
+
+  // End-of-turn model on the turn so far (null if the model is not ready).
+  checkTurnEnd() {
+    if (!this.speech.predictTurn || !this.turnAudio.length) return
+    const frames = this.turnAudio
+    const audio = new Float32Array(frames.length * FRAME)
+    frames.forEach((f, i) => audio.set(f, i * FRAME))
+    const probe = { done: false }
+    this.probe = probe
+    this.completion = null
+    const turnId = this.turnId
+    Promise.resolve(this.speech.predictTurn(audio))
+      .catch(() => null)
+      .then((probability) => {
+        probe.done = true
+        if (turnId !== this.turnId || this.probe !== probe || this.closed) return
+        this.completion = typeof probability === "number" && Number.isFinite(probability) ? probability : null
         this.afterTranscript()
       })
   }
 
   // A live caption for the piece being spoken, when Moonshine has nothing else to do.
   maybeGuess(piece) {
-    if (this.mode !== "listening" || this.busy || this.guessing) return
+    if (this.mode !== "listening" || this.busy || this.guessing || piece.entry) return
     if (piece.ms < INTERIM_MIN_MS || piece.ms > INTERIM_MAX_MS) return
     if (piece.ms - piece.interimAt < Math.max(INTERIM_EVERY_MS, this.guessCostMs || 0)) return
     if (piece.voicedMs < MIN_VOICED_MS) return
@@ -458,17 +604,32 @@ export class StreamTranscriber {
       this.ending = null
       this.mode = "watching"
       this.voicedRunMs = 0
-      this.onTurnEnd({ text: this.text(), reason })
+      this.onTurnEnd({ text: this.text(), reason, silenceMs: this.silenceMs })
       return
     }
     if (this.mode !== "listening") return
-    if (this.piece) return // already talking again
-    const text = this.text()
-    if (text && text !== this.lastPauseText) {
-      this.lastPauseText = text
-      this.onPause({ text })
-    }
+    if (this.talking) return // already talking again
+    if (this.probe && !this.probe.done) return // the end-of-turn model is still listening (~0.05-0.15 s)
+    this.maybePause()
     this.maybeEndTurn()
+  }
+
+  // Everything is transcribed and it may be the end: the tutor may start drafting.
+  maybePause() {
+    if (this.mode !== "listening" || this.talking || this.pendingPieces()) return
+    if (this.probe && !this.probe.done) return
+    const text = this.text()
+    if (!text || text === this.lastPauseText) return
+    const completion = this.completion
+    const policy = this.draftPolicy
+    const worthIt =
+      completion === null ||
+      completion >= policy.nowCompletion ||
+      (completion >= policy.soonCompletion && this.silenceMs >= policy.soonSilenceMs) ||
+      this.silenceMs >= policy.lateSilenceMs
+    if (!worthIt) return // checked again as the pause goes on
+    this.lastPauseText = text
+    this.onPause({ text, completion })
   }
 
   maybeEndTurn() {
@@ -476,7 +637,9 @@ export class StreamTranscriber {
     if (this.speechMs < MIN_SPEECH_MS || this.pendingPieces()) return
     const text = this.text()
     if (!text) return // only noise so far: keep listening
-    if (this.silenceMs >= endSilenceMs(text, { resumed: this.resumed })) this.endTurn("silence")
+    if (this.silenceMs >= endSilenceMs(text, { resumed: this.resumed, completion: this.completion })) {
+      this.endTurn("silence")
+    }
   }
 
   endTurn(reason, { force = false } = {}) {

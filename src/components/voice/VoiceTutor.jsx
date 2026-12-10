@@ -9,7 +9,7 @@
 //
 // Two modes, chosen by VOICE_MODE in the Django .env (GET /api/questions/voice/config):
 //   chat  the cheap option: the student's words are transcribed on their own device
-//         (Moonshine, free) while they talk; the tutor (VOICE_MODEL) starts drafting a
+//         (Moonshine, free) while they talk; the tutor (MARKING_MODEL) starts drafting a
 //         reply at every pause, and gpt-realtime speaks it the moment the turn ends.
 //         If the student carries on talking before the voice starts, the reply is
 //         cancelled and their turn continues. See services/voice/chatConversation.js.
@@ -309,6 +309,8 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText, onF
     const engine = new ChatConversation({
       questionId,
       maxTurnSeconds: maxSpeechSeconds,
+      maxTurns,
+      pipeline: config?.chat_pipeline || "luna",
       speak: speakReplies,
       onState: (state) => {
         if (chatRef.current !== engine) return
@@ -602,7 +604,7 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText, onF
                 {message.text}
               </MathText>
             ) : (
-              message.text
+              message.shown || message.text // the student's words: Parakeet's cleaner version once it is ready
             )}
           </Bubble>
         ))}

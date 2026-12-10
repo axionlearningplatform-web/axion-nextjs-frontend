@@ -10,16 +10,22 @@
 // sentence is sent on an open connection.
 //
 // say(text) -> an utterance: { chunks: Float32Array[] (24 kHz), done, failed, cancel(), onChange }
+//
+// Pipeline "realtime-mini" (VOICE_CHAT_PIPELINE): the session is the tutor itself (its
+// instructions hold the rules and this question's reference answer), and
+// respond(input) asks it for the whole reply: its voice arrives in chunks and its words
+// in utterance.transcript. Still out-of-band, so a candidate reply made during a pause
+// can be thrown away without touching anything else.
+//
+// Audio already made in this conversation is reused: a sentence that was voiced for a
+// draft and comes up again (the student said a little more, the reply did not change)
+// plays at once, and is not paid for twice.
 
 import { pcm16Base64ToFloat32 } from "./localSpeech"
 
 export const VOICE_RATE = 24000
 const CONNECT_TIMEOUT_MS = 10000
-// Short acknowledgements played the moment the student finishes, while the real
-// reply is still being written (made once per voice, then reused).
-const LEAD_INS = ["Mm-hm.", "Okay.", "Mm, okay."]
-const LEAD_IN_MAX_SECONDS = 1.0
-const leadInCache = new Map() // voice model -> [{ text, samples }]
+const AUDIO_CACHE_SIZE = 40 // sentences
 
 let nextTag = 0
 
@@ -31,10 +37,11 @@ export class ChatVoice {
     this.closed = false
     this.byTag = new Map() // tag -> utterance
     this.byResponse = new Map() // response id -> utterance
-    this.usage = { responses: 0, spoken: 0, text_in: 0, text_out: 0, audio_out: 0 }
+    this.usage = { responses: 0, spoken: 0, text_in: 0, cached_in: 0, text_out: 0, audio_out: 0 }
     this.reported = { ...this.usage }
-    this.lastLeadIn = -1
+    this.audioCache = new Map() // spoken text -> Float32Array[] (finished sentences)
     this.model = ""
+    this.pipeline = ""
   }
 
   // ── connection ─────────────────────────────────────────────────────────────
@@ -63,6 +70,7 @@ export class ChatVoice {
     }
     if (this.closed) throw new Error("closed")
     this.model = data.model || ""
+    this.pipeline = data.pipeline || "luna"
     await new Promise((resolve, reject) => {
       const socket = new WebSocket(data.url, ["realtime", `openai-insecure-api-key.${data.client_secret}`])
       this.socket = socket
@@ -78,7 +86,10 @@ export class ChatVoice {
         socket.close()
         settle(new Error("The tutor's voice took too long to connect."))
       }, CONNECT_TIMEOUT_MS)
-      socket.onopen = () => settle()
+      socket.onopen = () => {
+        settle()
+        this.warmUp()
+      }
       socket.onerror = () => settle(new Error("The tutor's voice could not connect."))
       socket.onmessage = (event) => {
         try {
@@ -96,6 +107,23 @@ export class ChatVoice {
         this.byTag.clear()
         this.byResponse.clear()
       }
+    })
+  }
+
+  // The first response on a new session is ~0.1 s slower than the rest (measured); a
+  // tiny text-only response right after connecting takes that hit long before the first
+  // reply (~$0.0001, no audio).
+  warmUp() {
+    this.send({
+      type: "response.create",
+      response: {
+        conversation: "none",
+        metadata: { tag: "warm-up" },
+        output_modalities: ["text"],
+        max_output_tokens: 16,
+        input: [],
+        instructions: "Reply with the single word: ok",
+      },
     })
   }
 
@@ -122,6 +150,15 @@ export class ChatVoice {
   say(text) {
     const tag = `s${(nextTag += 1)}`
     const utterance = new Utterance(this, tag, text)
+    const cached = this.audioCache.get(cacheKey(text))
+    if (cached) {
+      utterance.chunks = [...cached]
+      utterance.done = true
+      return utterance
+    }
+    utterance.onChange(() => {
+      if (utterance.done && !utterance.failed && !utterance.cancelled && utterance.chunks.length) this.remember(text, utterance.chunks)
+    })
     this.byTag.set(tag, utterance)
     const request = {
       type: "response.create",
@@ -131,6 +168,30 @@ export class ChatVoice {
         output_modalities: ["audio"],
         input: [],
         instructions: `Say exactly the following, and nothing else:\n${text}`,
+      },
+    }
+    if (!this.send(request)) {
+      this.open()
+        .then(() => {
+          if (!utterance.cancelled && !this.send(request)) utterance.finish(true)
+        })
+        .catch(() => utterance.finish(true))
+    }
+    return utterance
+  }
+
+  // realtime-mini: the tutor's reply to `input` (a JSON string), voiced unless textOnly.
+  respond(input, { textOnly = false } = {}) {
+    const tag = `r${(nextTag += 1)}`
+    const utterance = new Utterance(this, tag, "")
+    this.byTag.set(tag, utterance)
+    const request = {
+      type: "response.create",
+      response: {
+        conversation: "none",
+        metadata: { tag },
+        output_modalities: textOnly ? ["text"] : ["audio"],
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: input }] }],
       },
     }
     if (!this.send(request)) {
@@ -154,6 +215,9 @@ export class ChatVoice {
     } else if (type === "response.output_audio.delta") {
       const utterance = this.byResponse.get(event.response_id)
       if (utterance && !utterance.cancelled && event.delta) utterance.addChunk(pcm16Base64ToFloat32(event.delta))
+    } else if (type === "response.output_audio_transcript.delta" || type === "response.output_text.delta") {
+      const utterance = this.byResponse.get(event.response_id)
+      if (utterance && !utterance.cancelled && event.delta) utterance.addText(event.delta)
     } else if (type === "response.done") {
       const response = event.response || {}
       const utterance = this.byResponse.get(response.id) || this.byTag.get(response.metadata?.tag)
@@ -179,47 +243,18 @@ export class ChatVoice {
     const usage = response.usage
     if (!usage) return
     this.usage.responses += 1
-    if (utterance && !utterance.cancelled && !utterance.leadIn) this.usage.spoken += 1
+    if (utterance && !utterance.cancelled) this.usage.spoken += 1
     this.usage.text_in += usage.input_token_details?.text_tokens ?? usage.input_tokens ?? 0
+    this.usage.cached_in += usage.input_token_details?.cached_tokens_details?.text_tokens ?? usage.input_token_details?.cached_tokens ?? 0
     this.usage.text_out += usage.output_token_details?.text_tokens ?? 0
     this.usage.audio_out += usage.output_token_details?.audio_tokens ?? 0
   }
 
-  // ── acknowledgements ───────────────────────────────────────────────────────
-
-  // Makes the short acknowledgements once (a fraction of a cent), so one can play instantly.
-  prepareLeadIns() {
-    const key = this.model || "default"
-    if (leadInCache.has(key)) return
-    const clips = []
-    leadInCache.set(key, clips)
-    LEAD_INS.forEach((text) => {
-      const utterance = this.say(text)
-      utterance.leadIn = true
-      utterance.whenDone().then(() => {
-        if (utterance.failed || !utterance.chunks.length) return
-        const length = utterance.chunks.reduce((sum, chunk) => sum + chunk.length, 0)
-        if (length > VOICE_RATE * 2.5) return // it said more than asked: never use it
-        const samples = new Float32Array(length)
-        let offset = 0
-        utterance.chunks.forEach((chunk) => {
-          samples.set(chunk, offset)
-          offset += chunk.length
-        })
-        const trimmed = trimSilence(samples)
-        if (trimmed.length <= VOICE_RATE * LEAD_IN_MAX_SECONDS) clips.push({ text, samples: trimmed })
-      })
-    })
-  }
-
-  // A ready acknowledgement (never the same one twice in a row), or null.
-  leadIn() {
-    const clips = leadInCache.get(this.model || "default") || []
-    if (!clips.length) return null
-    let index = Math.floor(Math.random() * clips.length)
-    if (clips.length > 1 && index === this.lastLeadIn) index = (index + 1) % clips.length
-    this.lastLeadIn = index
-    return clips[index].samples
+  remember(text, chunks) {
+    const key = cacheKey(text)
+    this.audioCache.delete(key)
+    this.audioCache.set(key, chunks)
+    while (this.audioCache.size > AUDIO_CACHE_SIZE) this.audioCache.delete(this.audioCache.keys().next().value)
   }
 
   // ── cost log ───────────────────────────────────────────────────────────────
@@ -249,11 +284,11 @@ class Utterance {
     this.tag = tag
     this.text = text
     this.chunks = []
+    this.transcript = "" // respond(): the words of the reply, as they arrive
     this.responseId = null
     this.done = false
     this.failed = false
     this.cancelled = false
-    this.leadIn = false
     this.listeners = new Set()
   }
 
@@ -271,22 +306,16 @@ class Utterance {
     this.notify()
   }
 
+  addText(delta) {
+    this.transcript += delta
+    this.notify()
+  }
+
   finish(failed = false) {
     if (this.done) return
     this.done = true
     this.failed = failed
     this.notify()
-  }
-
-  whenDone() {
-    if (this.done) return Promise.resolve(this)
-    return new Promise((resolve) => {
-      const off = this.onChange(() => {
-        if (!this.done) return
-        off()
-        resolve(this)
-      })
-    })
   }
 
   cancel() {
@@ -297,14 +326,7 @@ class Utterance {
   }
 }
 
-// Cut leading/trailing near-silence from a clip so it plays the instant it is needed.
-function trimSilence(samples) {
-  const threshold = 0.01
-  let start = 0
-  let end = samples.length
-  while (start < end && Math.abs(samples[start]) < threshold) start += 1
-  while (end > start && Math.abs(samples[end - 1]) < threshold) end -= 1
-  start = Math.max(0, start - VOICE_RATE * 0.01)
-  end = Math.min(samples.length, end + VOICE_RATE * 0.06)
-  return samples.slice(start, end)
+// The same words always sound the same: exact text, ignoring spacing.
+function cacheKey(text) {
+  return String(text || "").replace(/\s+/g, " ").trim()
 }

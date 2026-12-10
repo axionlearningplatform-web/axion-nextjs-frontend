@@ -1,5 +1,7 @@
 // Voice tab speech, chat mode:
 //   - Moonshine speech-to-text, free and on-device (see speech.worker.js)
+//   - Parakeet: a cleaner transcript of each finished turn, for the screen only (refine.worker.js)
+//   - Smart Turn end-of-turn detection, free and on-device (see smartTurn.worker.js)
 //   - gap-free playback of the tutor's voice (audio streamed from gpt-realtime, see chatVoice.js)
 //
 // One shared instance for the whole app: once the speech model is loaded it
@@ -26,6 +28,12 @@ class LocalSpeech {
     this.listeners = new Set()
     this.state = { stt: { status: "idle", loaded: 0, total: 0, error: "", device: "" } }
     this.playback = null // the reply currently playing
+    this.turnWorker = null
+    this.turnPending = new Map() // id -> resolve
+    this.turnStatus = "idle" // idle | loading | ready | error
+    this.refineWorker = null
+    this.refinePending = new Map() // id -> resolve
+    this.refineStatus = "idle" // idle | loading | ready | error
   }
 
   // ── worker plumbing ────────────────────────────────────────────────────────
@@ -88,6 +96,106 @@ class LocalSpeech {
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
       this.ensureWorker().postMessage({ type: "transcribe", id, audio }, [audio.buffer])
+    })
+  }
+
+  // ── end of turn ──────────────────────────────────────────────────────────
+
+  // Optional: until it is ready (or if it cannot run) turns end on silence and words alone.
+  loadTurnModel() {
+    if (this.turnWorker || typeof Worker === "undefined") return
+    this.turnStatus = "loading"
+    const worker = new Worker(new URL("./smartTurn.worker.js", import.meta.url), { type: "module" })
+    this.turnWorker = worker
+    const failAll = () => {
+      this.turnPending.forEach((resolve) => resolve(null))
+      this.turnPending.clear()
+    }
+    worker.onmessage = ({ data }) => {
+      if (data.type === "ready") {
+        this.turnStatus = "ready"
+      } else if (data.type === "turn") {
+        this.turnPending.get(data.id)?.(data.probability)
+        this.turnPending.delete(data.id)
+      } else if (data.type === "error") {
+        if (data.id !== undefined) {
+          this.turnPending.get(data.id)?.(null)
+          this.turnPending.delete(data.id)
+        } else {
+          console.warn("End-of-turn model:", data.message)
+          this.turnStatus = "error"
+          failAll()
+        }
+      }
+    }
+    worker.onerror = (event) => {
+      console.warn("End-of-turn model:", event?.message || "crashed")
+      this.turnStatus = "error"
+      failAll()
+      worker.terminate()
+    }
+    worker.postMessage({ type: "load" })
+  }
+
+  // The last ~8 s of the turn (16 kHz mono) -> probability they have finished, or null.
+  predictTurn(audio) {
+    if (this.turnStatus !== "ready" || !audio?.length) return Promise.resolve(null)
+    const id = ++nextRequestId
+    return new Promise((resolve) => {
+      this.turnPending.set(id, resolve)
+      this.turnWorker.postMessage({ type: "predict", id, audio }, [audio.buffer])
+    })
+  }
+
+  // ── the cleaner transcript (screen only) ───────────────────────────────────
+
+  // Optional and in the background: if it cannot load here (memory, download), the
+  // student simply keeps seeing Moonshine's words.
+  loadRefiner() {
+    if (this.refineWorker || this.refineStatus === "error" || typeof Worker === "undefined") return
+    // Only where the live model is Moonshine v2: a device that had to fall back to v1 (too
+    // slow or short of memory) would struggle with Parakeet's ~850 MB as well.
+    if (this.state.stt.status !== "ready" || this.state.stt.device !== "moonshine-v2-medium") return
+    this.refineStatus = "loading"
+    const worker = new Worker(new URL("./refine.worker.js", import.meta.url), { type: "module" })
+    this.refineWorker = worker
+    const giveUp = (message) => {
+      console.warn("Transcript refinement is off:", message)
+      this.refineStatus = "error"
+      this.refinePending.forEach((resolve) => resolve(null))
+      this.refinePending.clear()
+      worker.terminate()
+      this.refineWorker = null
+    }
+    worker.onmessage = ({ data }) => {
+      if (data.type === "ready") {
+        this.refineStatus = "ready"
+      } else if (data.type === "refined") {
+        this.refinePending.get(data.id)?.(data.text || null)
+        this.refinePending.delete(data.id)
+      } else if (data.type === "error") {
+        if (data.id !== undefined) {
+          this.refinePending.get(data.id)?.(null)
+          this.refinePending.delete(data.id)
+        } else {
+          giveUp(data.message)
+        }
+      }
+    }
+    worker.onerror = (event) => giveUp(event?.message || "crashed")
+    worker.postMessage({ type: "load" })
+  }
+
+  // A whole turn (16 kHz mono) -> Parakeet's transcript, or null (not available / failed).
+  // Waits for the model if it is still loading.
+  refine(audio) {
+    if (!audio?.length) return Promise.resolve(null)
+    this.loadRefiner()
+    if (!this.refineWorker) return Promise.resolve(null)
+    const id = ++nextRequestId
+    return new Promise((resolve) => {
+      this.refinePending.set(id, resolve)
+      this.refineWorker.postMessage({ type: "refine", id, audio }, [audio.buffer])
     })
   }
 
