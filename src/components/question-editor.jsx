@@ -31,6 +31,9 @@ import {
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
+import { DiagramAssistant } from "@/components/diagram/DiagramAssistant"
+import { AiTaggingStatus } from "@/components/tagging/AiTaggingStatus"
+import { selectionFromSuggestions, TaggingWorkspace } from "@/components/tagging/TaggingWorkspace"
 
 const emptySolution = (name = "Main Solution", isPreferred = true) => ({
   id: createId(),
@@ -673,7 +676,7 @@ function SampleSolutionEditor({
   )
 }
 
-function TikzVisualsEditor({ visuals, onChange }) {
+function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = null }) {
   const normalized = Array.isArray(visuals) ? visuals : []
 
   function updateVisual(index, updates) {
@@ -716,6 +719,12 @@ function TikzVisualsEditor({ visuals, onChange }) {
             </span>
           </summary>
           <div className="grid gap-3 border-t border-[#3b2a22]/55 p-4">
+            <DiagramAssistant
+              visual={visual}
+              subjectId={subjectId}
+              questionId={questionId}
+              onApply={(patch) => updateVisual(index, patch)}
+            />
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 className="h-9 min-w-[180px] flex-1 rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-sm text-[#e5e2e1]"
@@ -728,7 +737,7 @@ function TikzVisualsEditor({ visuals, onChange }) {
                 size="sm"
                 type="button"
                 variant="outline"
-                onClick={() => updateVisual(index, { code: "", svg: "", alt_description: "" })}
+                onClick={() => updateVisual(index, { code: "", svg: "", alt_description: "", ai_spec: null })}
               >
                 Clear editor
               </Button>
@@ -742,13 +751,26 @@ function TikzVisualsEditor({ visuals, onChange }) {
                 <Trash2 className="size-4" />
               </Button>
             </div>
-            <Textarea
-              className="min-h-[180px] rounded-3xl border-[#3b2a22]/55 bg-white/[0.035] p-5 font-mono text-[13px] leading-relaxed text-[#e5e2e1] focus-visible:ring-[#ffb595]/40"
-              placeholder="Paste TikZ code here, e.g. \\begin{tikzpicture} ..."
-              spellCheck={false}
-              value={visual.code || ""}
-              onChange={(event) => updateVisual(index, { code: event.target.value, svg: "" })}
-            />
+            {visual.svg ? (
+              <div
+                className="flex justify-center rounded-2xl border border-[#3b2a22]/55 bg-[#16130f] p-3 [&_svg]:h-auto [&_svg]:max-h-[260px] [&_svg]:max-w-full"
+                aria-label="Rendered diagram"
+                dangerouslySetInnerHTML={{ __html: visual.svg }}
+              />
+            ) : null}
+            <details className="group/code" open={Boolean(visual.code?.trim()) && !visual.ai_spec}>
+              <summary className="cursor-pointer list-none text-[12px] text-[#8c8178] hover:text-[#dba476] [&::-webkit-details-marker]:hidden">
+                <ChevronDown className="mr-1 inline size-3.5 transition-transform group-open/code:rotate-180" />
+                TikZ code (optional, for advanced edits)
+              </summary>
+              <Textarea
+                className="mt-2 min-h-[180px] rounded-3xl border-[#3b2a22]/55 bg-white/[0.035] p-5 font-mono text-[13px] leading-relaxed text-[#e5e2e1] focus-visible:ring-[#ffb595]/40"
+                placeholder="Paste TikZ code here, e.g. \\begin{tikzpicture} ..."
+                spellCheck={false}
+                value={visual.code || ""}
+                onChange={(event) => updateVisual(index, { code: event.target.value, svg: "" })}
+              />
+            </details>
             <div className="grid gap-2">
               <label className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">
                 Alt description {visual.code?.trim() ? <span className="text-[#d58a64]">*</span> : null}
@@ -768,6 +790,53 @@ function TikzVisualsEditor({ visuals, onChange }) {
           </div>
         </details>
       ))}
+    </div>
+  )
+}
+
+function VoiceModeFields({ enabled, guidance, onEnabledChange, onGuidanceChange }) {
+  return (
+    <div className="grid gap-3 rounded-2xl border border-[#3b2a22]/55 bg-[#181410] p-4">
+      <label className="flex cursor-pointer items-center justify-between gap-4">
+        <span>
+          <span className="block text-sm font-semibold text-[#e5e2e1]">Enable Voice Mode</span>
+          <span className="block text-xs text-[#8c8178]">
+            Students can explain their answer out loud to the AI tutor. Off: no Voice tab for this question.
+          </span>
+        </span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          onClick={() => onEnabledChange(!enabled)}
+          className={cn(
+            "relative h-6 w-11 shrink-0 rounded-full border transition-colors",
+            enabled ? "border-[#c8864a]/70 bg-[#c8864a]/60" : "border-[#3b2a22] bg-white/[0.06]"
+          )}
+        >
+          <span
+            className={cn(
+              "absolute top-0.5 size-[18px] rounded-full bg-[#f0ebe4] transition-all",
+              enabled ? "left-[22px]" : "left-0.5"
+            )}
+          />
+        </button>
+      </label>
+      {enabled && (
+        <div className="grid gap-1.5">
+          <label htmlFor="voice-guidance" className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">
+            Voice Guidance (Optional)
+          </label>
+          <Textarea
+            id="voice-guidance"
+            className="min-h-[96px] rounded-2xl border-[#3b2a22]/55 bg-white/[0.035] p-4 text-sm leading-relaxed text-[#e5e2e1] focus-visible:ring-[#ffb595]/40"
+            placeholder="Concepts the tutor could probe, misconceptions to look for, reasoning students should explain… The tutor uses this as guidance and skips anything the student has already shown."
+            value={guidance}
+            maxLength={4000}
+            onChange={(event) => onGuidanceChange(event.target.value)}
+          />
+        </div>
+      )}
     </div>
   )
 }
@@ -906,10 +975,19 @@ function SolutionSamplePathwaysEditor({ solutions, onChange }) {
             className="overflow-hidden rounded-[8px] border border-[#3b2a22]/55 bg-[#181410]"
             key={solution.id}
           >
-            <button
-              type="button"
+            <div
+              role="button"
+              tabIndex={0}
+              aria-expanded={isOpen}
               className="flex w-full cursor-pointer list-none items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-[#181410]"
               onClick={() => setOpenId(isOpen ? "" : solution.id)}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget) return
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault()
+                  setOpenId(isOpen ? "" : solution.id)
+                }
+              }}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
                 <span
@@ -966,7 +1044,7 @@ function SolutionSamplePathwaysEditor({ solutions, onChange }) {
                 </Button>
                 <ChevronDown className={cn("size-4 shrink-0 text-[#a28c83] transition-transform", isOpen && "rotate-180")} />
               </div>
-            </button>
+            </div>
 
             {isOpen && (
               <div className="grid gap-3 border-t border-[#3b2a22]/55 p-4">
@@ -981,183 +1059,6 @@ function SolutionSamplePathwaysEditor({ solutions, onChange }) {
           </div>
         )
       })}
-    </div>
-  )
-}
-
-function TagTaxonomyPicker({
-  tags,
-  selectedIds,
-  onChange,
-  parentSelectedIds = [],
-  deepOnly = false,
-  showDeep = true,
-}) {
-  const [openRoot, setOpenRoot] = useState(null)
-  const closeTimerRef = useRef(null)
-  const layer1 = tags.filter((tag) => tag.layer === 1 && isTaxonomyTag(tag))
-  const selectedSet = new Set(selectedIds)
-  const parentSet = new Set(parentSelectedIds)
-  const hasMainPath = parentSelectedIds.some((id) => {
-    const tag = tags.find((item) => item.id === id)
-    return tag?.layer === 2
-  })
-
-  function toggle(tag) {
-    const descendants = getDescendantIds(tags, tag.id)
-    if (selectedSet.has(tag.id)) {
-      onChange(selectedIds.filter((id) => id !== tag.id && !descendants.includes(id)))
-    } else {
-      onChange([...selectedIds, tag.id])
-    }
-  }
-
-  function children(parentId, layer) {
-    return tags.filter((tag) => tag.parent_id === parentId && tag.layer === layer && isTaxonomyTag(tag))
-  }
-
-  function openFlyout(tagId) {
-    if (closeTimerRef.current) clearTimeout(closeTimerRef.current)
-    setOpenRoot(tagId)
-  }
-
-  function scheduleCloseFlyout() {
-    if (closeTimerRef.current) clearTimeout(closeTimerRef.current)
-    closeTimerRef.current = setTimeout(() => setOpenRoot(null), 320)
-  }
-
-  useEffect(() => {
-    return () => {
-      if (closeTimerRef.current) clearTimeout(closeTimerRef.current)
-    }
-  }, [])
-
-  if (deepOnly) {
-    const layer2Parents = tags.filter((tag) => tag.layer === 2 && parentSet.has(tag.id))
-    const conceptTags = hasMainPath ? layer2Parents.flatMap((parent) => children(parent.id, 3)) : []
-    const groups = [
-      { label: "Layer 3 concepts", tags: conceptTags },
-    ].filter(Boolean)
-
-    return (
-      <div className="grid gap-3">
-        {!hasMainPath && (
-          <span className="text-sm text-[#a28c83]">Assign a Layer 1 topic and Layer 2 subtopic to unlock concept tags.</span>
-        )}
-        {hasMainPath && conceptTags.length === 0 && (
-          <span className="text-sm text-[#a28c83]">No concepts exist yet.</span>
-        )}
-        {groups.map((group) => group.tags.length > 0 && (
-          <div className="grid gap-2" key={group.label}>
-            <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[#8c8178]">{group.label}</p>
-            <div className="flex flex-wrap gap-2">
-              {group.tags.map((tag) => (
-                <button
-                  className={cn(
-                    "rounded-full border px-3 py-1.5 text-[13px] font-medium transition-colors",
-                    selectedSet.has(tag.id)
-                      ? "border-[#ffb595]/60 bg-[#4a2f26] text-[#ffb595]"
-                      : "border-[#3b2a22]/55 bg-white/[0.035] text-[#9a8880] hover:border-[#7c573a]/55 hover:bg-[#211913] hover:text-[#dba476]"
-                  )}
-                  key={tag.id}
-                  type="button"
-                  onClick={() => toggle(tag)}
-                >
-                  L3 · {tag.name}
-                </button>
-              ))}
-            </div>
-          </div>
-        ))}
-      </div>
-    )
-  }
-
-  return (
-    <div className="grid gap-4">
-      <div className="flex flex-wrap gap-2">
-        {layer1.length === 0 && (
-          <span className="text-sm text-[#a28c83]">Create Layer 1 tags in the Tags admin section.</span>
-        )}
-        {layer1.map((tag) => {
-          const selected = selectedSet.has(tag.id)
-          const subtopics = children(tag.id, 2)
-          return (
-            <span
-              className="relative"
-              key={tag.id}
-              onMouseEnter={() => openFlyout(tag.id)}
-              onMouseLeave={scheduleCloseFlyout}
-            >
-              <button
-                className={cn(
-                  "rounded-full border px-2.5 py-1 text-[13px] font-medium transition-colors",
-                  selected
-                    ? "border-[#ffb595]/60 bg-[#4a2f26] text-[#ffb595]"
-                    : "border-[#3b2a22]/55 bg-white/[0.035] text-[#9a8880] hover:border-[#7c573a]/55 hover:bg-[#211913] hover:text-[#dba476]"
-                )}
-                type="button"
-                onClick={() => toggle(tag)}
-              >
-                {tag.name}
-              </button>
-              {openRoot === tag.id && subtopics.length > 0 && (
-                <span
-                  className="absolute left-0 top-9 z-30 grid min-w-[240px] gap-2 rounded-[8px] border border-[#3b2a22]/70 bg-[#181410] p-3 shadow-[0_12px_40px_rgba(0,0,0,0.5)]"
-                  onMouseEnter={() => openFlyout(tag.id)}
-                  onMouseLeave={scheduleCloseFlyout}
-                >
-                  <span className="px-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[#8c8178]">
-                    Layer 2 under {tag.name}
-                  </span>
-                  {subtopics.map((child) => (
-                    <button
-                      className={cn(
-                        "rounded-[6px] border px-3 py-2 text-left text-[13px] font-medium transition-colors",
-                        selectedSet.has(child.id)
-                          ? "border-[#ffb595]/60 bg-[#4a2f26] text-[#ffb595]"
-                          : "border-[#3b2a22]/55 bg-white/[0.035] text-[#9a8880] hover:border-[#7c573a]/55 hover:bg-[#211913] hover:text-[#dba476]"
-                      )}
-                      key={child.id}
-                      type="button"
-                      onClick={() => {
-                        const withParent = selectedSet.has(tag.id) ? selectedIds : [...selectedIds, tag.id]
-                        onChange(
-                          selectedSet.has(child.id)
-                            ? withParent.filter((id) => id !== child.id && !getDescendantIds(tags, child.id).includes(id))
-                            : [...withParent, child.id]
-                        )
-                      }}
-                    >
-                      {child.name}
-                    </button>
-                  ))}
-                </span>
-              )}
-            </span>
-          )
-        })}
-      </div>
-
-      {showDeep && selectedIds.some((id) => tags.find((tag) => tag.id === id)?.layer === 2) && (
-        <div className="rounded-2xl border border-[#3b2a22]/55 bg-[#181410] p-3">
-          <p className="mb-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-[#8c8178]">
-            Granular tags for this question
-          </p>
-          <TagTaxonomyPicker
-            tags={tags}
-            selectedIds={selectedIds}
-            onChange={onChange}
-            parentSelectedIds={selectedIds}
-            deepOnly
-          />
-        </div>
-      )}
-      {!showDeep && selectedIds.some((id) => tags.find((tag) => tag.id === id)?.layer === 2) && (
-        <p className="rounded-2xl border border-[#3b2a22]/55 bg-[#181410] px-4 py-3 text-sm text-[#a28c83]">
-          Layer 3 concept tags are optional inside each part.
-        </p>
-      )}
     </div>
   )
 }
@@ -1319,6 +1220,23 @@ function McqOptionsEditor({
   )
 }
 
+
+// Error messages from a failed save that have no inline slot (everything except question_text).
+function serverErrorMessages(errors) {
+  if (!errors || typeof errors !== "object") return []
+  const out = []
+  for (const [field, value] of Object.entries(errors)) {
+    if (field === "question_text") continue
+    const label = field === "detail" || field === "__all__" ? "" : `${field.replaceAll("_", " ")}: `
+    const items = Array.isArray(value) ? value : [value]
+    for (const item of items) {
+      const text = typeof item === "string" ? item : item?.message || item?.msg || ""
+      if (text) out.push(`${label}${text}`)
+    }
+  }
+  return [...new Set(out)]
+}
+
 export function QuestionEditor({
   initialData = null,
   subjects = [],
@@ -1358,6 +1276,11 @@ export function QuestionEditor({
   const [attachments, setAttachments] = useState([])
   const [solutions, setSolutions] = useState([])
   const [tagIds, setTagIds] = useState([])
+  const [microSkillIds, setMicroSkillIds] = useState([])
+  const [voiceEnabled, setVoiceEnabled] = useState(false)
+  const [voiceGuidance, setVoiceGuidance] = useState("")
+  const [aiTagging, setAiTagging] = useState(null)
+  const [suggestionsApplied, setSuggestionsApplied] = useState(false)
   const [useTagMarking, setUseTagMarking] = useState(true)
   const [rootMarkingCriteria, setRootMarkingCriteria] = useState([])
   const [mcqOptions, setMcqOptions] = useState(defaultMcqOptions)
@@ -1387,6 +1310,10 @@ export function QuestionEditor({
     ? `/api/questions/tags/?subject_id=${subjectId}`
     : "/api/questions/tags/"
   const { data: tags = [] } = useSWR(tagsUrl, fetcher)
+  const { data: microSkills = [] } = useSWR(
+    taggingMode === "full" && subjectId ? `/api/questions/micro-skills/?subject_id=${subjectId}` : null,
+    fetcher
+  )
   const selectedTags = tags.filter((tag) => tagIds.includes(tag.id))
   const sourcePlaceholder = `e.g. HSC ${subject || lockedSubject?.name || "Chemistry"} 2025`
   const useCriteriaMode = !useTagMarking
@@ -1466,6 +1393,11 @@ export function QuestionEditor({
     setAttachments(initialData.attachments || [])
     setSolutions(normalizeSolutionsForState(initialData.solutions || [], initialData.tag_requirements || [], initialData.sample_solution || ""))
     setTagIds(initialData.tag_ids || [])
+    setMicroSkillIds(initialData.micro_skill_ids || [])
+    setVoiceEnabled(Boolean(initialData.voice_enabled))
+    setVoiceGuidance(initialData.voice_guidance || "")
+    setAiTagging(initialData.ai_tagging || null)
+    setSuggestionsApplied(false)
     setUseTagMarking(initialData.use_tag_marking !== false)
     setRootMarkingCriteria(
       normalizeCriteriaRows(initialData.marks || 1, initialData.marking_criteria || [])
@@ -1496,6 +1428,43 @@ export function QuestionEditor({
     setAnswerType(legacyAnswerTypeFromModes(defaults))
     setAnswerValue((value) => hasProceduralMode(defaults) ? value : "")
   }, [initialData, isMathSubject])
+
+  function hasAnyTags() {
+    return Boolean(tagIds.length || microSkillIds.length || parts.some((part) => (part.tag_ids || []).length))
+  }
+
+  function applySuggestions(job) {
+    if (!job?.suggestions?.paths && !job?.suggestions?.micro_skills) return
+    const labels = parts.map((part, index) => part.label || String.fromCharCode(97 + index))
+    const selection = selectionFromSuggestions(job, tags, isMcq ? [] : labels)
+    setTagIds(selection.questionIds)
+    setParts((current) => current.map((part, index) => ({
+      ...part,
+      tag_ids: selection.partIds[index] || [],
+      tag_requirements: (selection.partIds[index] || []).map((id) => ({ tag_id: id })),
+    })))
+    setMicroSkillIds(selection.microSkillIds)
+    setSuggestionsApplied(true)
+  }
+
+  // Moderation: a question with AI suggestions and no tags yet opens with the suggestions
+  // pre-filled (once per question, after the taxonomy has loaded). They are only saved —
+  // and only become approved tags — when the coordinator saves.
+  const prefilledForRef = useRef(null)
+  useEffect(() => {
+    if (taggingMode !== "full" || !initialData?.id || !tags.length) return
+    if (prefilledForRef.current === initialData.id) return
+    prefilledForRef.current = initialData.id
+    const job = initialData.ai_tagging
+    const untagged = !(initialData.tag_ids || []).length
+      && !(initialData.micro_skill_ids || []).length
+      && !(initialData.parts || []).some((part) => (part.tag_ids || []).length)
+    if (untagged && !job?.reviewed_at && (job?.status === "ready" || job?.status === "needs_review")) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      applySuggestions(job)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taggingMode, initialData, tags])
 
   function updateQuestionType(value) {
     if (value === questionType) return
@@ -1572,6 +1541,9 @@ export function QuestionEditor({
       shuffle_options: isMcq ? shuffleOptions : false,
       explanation: isMcq ? explanation : "",
       tag_ids: tagIds,
+      micro_skill_ids: microSkillIds,
+      voice_enabled: voiceEnabled,
+      voice_guidance: voiceGuidance,
       tag_requirements: isMcq || parts.length ? [] : (tagIds || []).map((id) => ({ tag_id: id })),
       solutions: includeSolutionPathways && parts.length === 0 ? solutionsPayload(solutions) : [],
       import_source: importSource,
@@ -1646,7 +1618,7 @@ export function QuestionEditor({
     lastDraftPayloadRef.current = nextPayloadKey
     onDraftChange(nextPayload)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subject, subjectId, marks, questionType, level, questionText, sampleSolution, answerType, answerModes, answerValue, tikzCode, diagramSvg, tikzVisuals, importSource, parts, attachments, tagIds, solutions, tags, rootMarkingCriteria, useTagMarking, mcqOptions, correctOption, shuffleOptions, explanation])
+  }, [subject, subjectId, marks, questionType, level, questionText, sampleSolution, answerType, answerModes, answerValue, tikzCode, diagramSvg, tikzVisuals, importSource, parts, attachments, tagIds, microSkillIds, voiceEnabled, voiceGuidance, solutions, tags, rootMarkingCriteria, useTagMarking, mcqOptions, correctOption, shuffleOptions, explanation])
 
   return (
     <div className={cn("grid gap-8", !hidePreview && "lg:grid-cols-2")}>
@@ -1850,6 +1822,8 @@ export function QuestionEditor({
                   <TikzVisualsEditor
                     visuals={tikzVisuals}
                     onChange={setTikzVisuals}
+                    subjectId={subjectId ? Number(subjectId) : null}
+                    questionId={initialData?.id || null}
                   />
                 </DropdownSection>
 
@@ -2015,6 +1989,8 @@ export function QuestionEditor({
                           summary={`${part.tikz_visuals?.filter((item) => item.code)?.length || 0} added`}
                         >
                           <TikzVisualsEditor
+                            subjectId={subjectId ? Number(subjectId) : null}
+                            questionId={initialData?.id || null}
                             visuals={part.tikz_visuals || []}
                             onChange={(value) => {
                               const next = [...parts]
@@ -2144,26 +2120,9 @@ export function QuestionEditor({
                         )}
 
                         {showTagging && (
-                        <DropdownSection
-                          title="Concepts"
-                          summary={`${selectedLayer3TagCount(part.tag_ids || [], tags)} selected`}
-                        >
-                          <TagTaxonomyPicker
-                            tags={tags}
-                            selectedIds={part.tag_ids || []}
-                            parentSelectedIds={tagIds}
-                            deepOnly
-                            onChange={(value) => {
-                              const next = [...parts]
-                              next[index] = {
-                                ...part,
-                                tag_ids: value,
-                                tag_requirements: value.map((id) => ({ tag_id: id })),
-                              }
-                              setParts(next)
-                            }}
-                          />
-                        </DropdownSection>
+                          <p className="text-xs text-[#8c8178]">
+                            Concepts for this part: {selectedLayer3TagCount(part.tag_ids || [], tags)} selected — assign them in Tags below.
+                          </p>
                         )}
 
                       </div>
@@ -2242,27 +2201,55 @@ export function QuestionEditor({
                   </div>
                 )}
 
+                <VoiceModeFields
+                  enabled={voiceEnabled}
+                  guidance={voiceGuidance}
+                  onEnabledChange={setVoiceEnabled}
+                  onGuidanceChange={setVoiceGuidance}
+                />
+
                 {showTagging && (
                 <Field>
                   <FieldLabel className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">Tags</FieldLabel>
-                  <div className="flex flex-wrap gap-2 rounded-2xl border border-[#3b2a22]/55 bg-[#181410] p-3">
-                    {tags.length === 0 && (
-                      <span className="text-sm text-[#a28c83]">
-                        Add question tags in the Tags admin section.
-                      </span>
-                    )}
-                    {tags.length > 0 && (
-                      <TagTaxonomyPicker
-                        tags={tags}
-                        selectedIds={tagIds}
-                        onChange={(value) => {
-                          setTagIds(value)
-                          if (validationMessage) setValidationMessage("")
+                  {initialData?.id && (
+                    <div className="mb-3">
+                      <AiTaggingStatus
+                        questionId={initialData.id}
+                        aiTagging={aiTagging}
+                        applied={suggestionsApplied}
+                        onUpdated={(next) => {
+                          setAiTagging(next)
+                          if (!hasAnyTags()) applySuggestions(next)
                         }}
-                        showDeep={isMcq || parts.length === 0}
+                        onApply={() => applySuggestions(aiTagging)}
                       />
-                    )}
-                  </div>
+                      {suggestionsApplied && (
+                        <p className="mt-2 text-xs text-sky-200/80">
+                          AI suggestions are pre-filled below. Review them, then save — nothing is approved until you do.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <TaggingWorkspace
+                    tags={tags}
+                    questionTagIds={tagIds}
+                    onQuestionTagIdsChange={(value) => {
+                      setTagIds(value)
+                      if (validationMessage) setValidationMessage("")
+                    }}
+                    parts={isMcq ? [] : parts}
+                    onPartTagIdsChange={(partIndex, value) => {
+                      setParts((current) => current.map((item, itemIndex) => (
+                        itemIndex === partIndex
+                          ? { ...item, tag_ids: value, tag_requirements: value.map((id) => ({ tag_id: id })) }
+                          : item
+                      )))
+                    }}
+                    microSkills={microSkills}
+                    microSkillIds={microSkillIds}
+                    onMicroSkillIdsChange={setMicroSkillIds}
+                    aiTagging={aiTagging}
+                  />
                 </Field>
                 )}
 
@@ -2288,6 +2275,15 @@ export function QuestionEditor({
                   <p className="rounded-[4px] border border-[#7c573a]/50 bg-[#1b1713] px-4 py-3 text-[13px] tracking-[0.02em] text-[#dba476]">
                     {validationMessage}
                   </p>
+                )}
+
+                {serverErrorMessages(errors).length > 0 && (
+                  // Server-side problems not shown next to a field stay visible until the next save.
+                  <div role="alert" className="rounded-[4px] border border-red-500/25 bg-red-500/10 px-4 py-3 text-[13px] leading-relaxed text-red-200">
+                    {serverErrorMessages(errors).map((text) => (
+                      <p key={text}>{text}</p>
+                    ))}
+                  </div>
                 )}
 
                 <Button

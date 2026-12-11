@@ -53,6 +53,14 @@ const STATUS_DOTS = {
 
 const ACTIONABLE_MODERATION = new Set(["submitted", "under_review", "needs_revision"])
 
+const AI_TAGGING_LABEL = {
+  pending: "AI tags: not run",
+  processing: "AI tags: running",
+  ready: "AI tags suggested",
+  needs_review: "AI tags: review",
+  failed: "Manual tagging",
+}
+
 function flattenSaveErrors(data) {
   if (!data || typeof data !== "object") return "Could not save."
   if (data.detail) return String(data.detail)
@@ -137,7 +145,9 @@ export default function SubjectModerationPage() {
     return raw.filter((item) => ACTIONABLE_MODERATION.has(item.moderation_status))
   }, [questionsPayload])
 
-  const [activeId, setActiveId] = useState(null)
+  const [selectedId, setActiveId] = useState(null)
+  // Default to the first item in the queue without an extra render.
+  const activeId = selectedId ?? queue[0]?.id ?? null
   const [editorData, setEditorData] = useState(null)
   const [draft, setDraft] = useState(null)
   const [status, setStatus] = useState("idle")
@@ -163,14 +173,16 @@ export default function SubjectModerationPage() {
 
   useEffect(() => {
     if (!activeId) return
-    loadDetail(activeId)
-  }, [activeId, loadDetail])
-
-  useEffect(() => {
-    if (queue.length && !activeId) {
-      setActiveId(queue[0].id)
+    let cancelled = false
+    fetcher(`${QUESTIONS_API_URL}${activeId}/`).then((detail) => {
+      if (cancelled) return
+      setEditorData(detail)
+      setDraft(null)
+    }).catch(() => {})
+    return () => {
+      cancelled = true
     }
-  }, [queue, activeId])
+  }, [activeId])
 
   async function patchQuestion(id, body) {
     const response = await fetch(`${QUESTIONS_API_URL}${id}/`, {
@@ -354,8 +366,8 @@ export default function SubjectModerationPage() {
           </p>
           <h1 className="mt-2 font-serif text-[32px] font-medium tracking-[-0.01em] text-[#f0ebe4]">Question Moderation</h1>
           <p className="mt-2 max-w-3xl text-[13px] leading-relaxed text-[#6f6258]">
-            Review the queue, edit in place, assign Layer 1–3 tags, then publish, request analyst changes, reject, or
-            delete. Rejected questions stay in the database but no longer appear here. Same record as the question bank —
+            Review the queue, edit in place, check the AI-suggested Layer 1–3 paths and micro-skills, then publish,
+            request analyst changes, reject, or delete. Rejected questions stay in the database but no longer appear here. Same record as the question bank —
             no duplicate copies.
           </p>
         </div>
@@ -440,6 +452,18 @@ export default function SubjectModerationPage() {
                     <p className="mt-2 line-clamp-3 text-[12px] leading-relaxed text-[#5a4f48]">
                       {(item.question_preview || item.question_text || "").slice(0, 260)}
                     </p>
+                    {AI_TAGGING_LABEL[item.ai_tagging_status] && (
+                      <p
+                        className={cn(
+                          "mt-2 text-[10px] font-semibold uppercase tracking-[0.06em]",
+                          item.ai_tagging_status === "failed" ? "text-red-300/70"
+                            : item.ai_tagging_status === "needs_review" ? "text-amber-200/70"
+                              : "text-sky-200/60"
+                        )}
+                      >
+                        {AI_TAGGING_LABEL[item.ai_tagging_status]}
+                      </p>
+                    )}
                   </button>
                 ))}
                 {queue.length === 0 && (

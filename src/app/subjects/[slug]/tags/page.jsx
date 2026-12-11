@@ -8,6 +8,7 @@ import rehypeKatex from "rehype-katex"
 import useSWR from "swr"
 import { ChevronRight, Loader2, Plus, Trash2 } from "lucide-react"
 
+import { MicroSkillManager } from "@/components/tagging/MicroSkillManager"
 import fetcher from "@/lib/fetcher"
 import { cn } from "@/lib/utils"
 
@@ -374,7 +375,7 @@ export default function SubjectTagsPage() {
             Question Tags
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-[#8c8178]">
-        Build the three-layer map analysts use for questions. Students only see layers 1 and 2 in Daily Practice.
+        Build the three-layer map analysts use for questions, plus independent micro-skills. Students only see layers 1 and 2 in Daily Practice.
           </p>
         </div>
 
@@ -449,6 +450,8 @@ export default function SubjectTagsPage() {
             )
           })}
         </div>
+
+        <MicroSkillManager subject={subject} />
       </section>
     </main>
   )

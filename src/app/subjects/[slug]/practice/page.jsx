@@ -1096,9 +1096,16 @@ function AnswerArea({
   const pagesUsed = scans.length + uploads.length
   const isMcq = question?.question_type === "mcq"
   const locked = submitted && !markingDisabled
-  const answerTabs = markingDisabled ? ["type", "draw"] : ["type", "draw", "photo", "voice"]
+  // Voice only exists for questions whose author enabled it (the backend enforces the same).
+  const voiceAvailable = !markingDisabled && Boolean(question?.voice_enabled)
+  const [mcqVoiceOpen, setMcqVoiceOpen] = useState(false)
+  const answerTabs = markingDisabled
+    ? ["type", "draw"]
+    : voiceAvailable
+      ? ["type", "draw", "photo", "voice"]
+      : ["type", "draw", "photo"]
   const activeAnswerTab =
-    markingDisabled && (activeTab === "photo" || activeTab === "voice") ? "type" : activeTab
+    (markingDisabled && activeTab === "photo") || (activeTab === "voice" && !voiceAvailable) ? "type" : activeTab
   const marked = Boolean((markingResult || betaSampleRevealed) && !markingLoading)
   // Marking failed after submitting: never a dead end — retry or move on.
   const markingFailed = Boolean(submitted && markingError && !markingResult && !markingLoading)
@@ -1473,6 +1480,24 @@ function AnswerArea({
 
   return (
     <section className="border-t border-white/[0.06] px-6 py-6 md:px-12">
+      {isMcq && voiceAvailable && (
+        <div className="mb-5">
+          <button
+            type="button"
+            onClick={() => setMcqVoiceOpen((open) => !open)}
+            aria-expanded={mcqVoiceOpen}
+            className="h-9 border-b border-transparent text-[11px] font-semibold uppercase tracking-[0.08em] text-[#8f8982] transition-colors hover:text-[#e8e4dc]"
+          >
+            {mcqVoiceOpen ? "Hide voice" : "Talk it through (voice)"}
+          </button>
+          {mcqVoiceOpen && (
+            <div className="mt-3">
+              {/* Voice: explain the choice out loud to the tutor. Not marked or saved. */}
+              <VoiceTutor questionId={questionId} isVisible={mcqVoiceOpen} MathText={MarkdownMath} onFinishedChange={setVoiceFinished} />
+            </div>
+          )}
+        </div>
+      )}
       {isMcq ? (
         <div className="flex justify-end gap-3">
           {canMoveNext && (
@@ -1577,7 +1602,7 @@ function AnswerArea({
         />
       </div>
 
-      {!markingDisabled && (
+      {voiceAvailable && (
         <div className={activeAnswerTab === "voice" ? "grid gap-5" : "hidden"}>
           {/* Voice: explain the answer out loud to the tutor. Not marked or saved. */}
           <VoiceTutor

@@ -5,6 +5,7 @@ import { useParams } from "next/navigation"
 import useSWR from "swr"
 
 import { QuestionEditor } from "@/components/question-editor"
+import { TaggingRunNotice } from "@/components/tagging/TaggingRunNotice"
 import fetcher from "@/lib/fetcher"
 
 const QUESTIONS_API_URL = "/api/questions/"
@@ -15,6 +16,7 @@ export default function Questions() {
   const [message, setMessage] = useState("")
   const [errors, setErrors] = useState({})
   const [status, setStatus] = useState("idle")
+  const [createdId, setCreatedId] = useState(null)
   const params = useParams()
   const { data: subjects = [] } = useSWR(SUBJECTS_API_URL, fetcher)
   const lockedSubject = subjects.find(
@@ -43,6 +45,9 @@ export default function Questions() {
     const responseData = await response.json()
 
     if (response.ok) {
+
+      // Entering moderation: the server suggests curriculum tags in the background; show its progress.
+      setCreatedId(responseData.id)
 
       setTimeout(() => {
 
@@ -113,6 +118,8 @@ export default function Questions() {
 
           onClearErrors={() => setErrors({})}
         />
+
+        {createdId && <TaggingRunNotice key={createdId} questionId={createdId} />}
 
       </div>
 

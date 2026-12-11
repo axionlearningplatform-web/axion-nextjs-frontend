@@ -774,6 +774,31 @@ export default function VoiceTutor({ questionId, isVisible = true, MathText, onF
           )}
         </div>
       )}
+
+      {mode === "chat" && (
+        // Attribution required by CC BY 4.0 (Parakeet); full list in THIRD_PARTY_NOTICES.md.
+        <p className="border-t border-white/[0.04] px-5 py-2 text-[10px] leading-relaxed text-[#5f5953]">
+          On-device transcription: NVIDIA{" "}
+          <a
+            href="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2"
+            target="_blank"
+            rel="noreferrer"
+            className="underline underline-offset-2 hover:text-[#9b8f84]"
+          >
+            Parakeet TDT 0.6B v2
+          </a>{" "}
+          (
+          <a
+            href="https://creativecommons.org/licenses/by/4.0/"
+            target="_blank"
+            rel="noreferrer"
+            className="underline underline-offset-2 hover:text-[#9b8f84]"
+          >
+            CC BY 4.0
+          </a>
+          , converted to ONNX) and Moonshine (MIT).
+        </p>
+      )}
     </div>
   )
 }

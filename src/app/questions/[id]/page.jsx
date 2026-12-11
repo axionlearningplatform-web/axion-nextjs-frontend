@@ -7,6 +7,7 @@ import useSWR from "swr"
 import { useAuth } from "@/components/authProvider"
 import fetcher from "@/lib/fetcher"
 import { QuestionEditor } from "@/components/question-editor"
+import { TaggingRunNotice } from "@/components/tagging/TaggingRunNotice"
 
 const QUESTIONS_API_URL = "/api/questions/"
 
@@ -26,6 +27,7 @@ export default function Page() {
   const router = useRouter()
 
   const [deleting, setDeleting] = useState(false)
+  const [taggingRun, setTaggingRun] = useState(0)
 
   const {
     data,
@@ -38,14 +40,11 @@ export default function Page() {
   const { data: subjects = [] } = useSWR("/api/subjects/", fetcher)
   const lockedSubject = subjects.find((subject) => subject.slug === params?.slug)
 
-  const isHeadCoordinatorSubject = useMemo(() => {
-    if (data?.subject_id == null) return false
-    return (
-      auth.subjectMemberships?.some(
-        (m) => membershipMatchesSubject(m, data.subject_id) && m.role === "head_coordinator"
-      ) ?? false
-    )
-  }, [auth.subjectMemberships, data?.subject_id])
+  const isHeadCoordinatorSubject =
+    data?.subject_id != null &&
+    (auth.subjectMemberships?.some(
+      (m) => membershipMatchesSubject(m, data.subject_id) && m.role === "head_coordinator"
+    ) ?? false)
 
   const taggingMode = isHeadCoordinatorSubject ? "full" : "hidden"
 
@@ -81,6 +80,10 @@ export default function Page() {
     const responseData = await response.json()
 
     if (response.ok) {
+      // A (re)submission whose content changed is queued for fresh tag suggestions: run them here.
+      if (!isHeadCoordinatorSubject && responseData.ai_tagging?.status === "pending") {
+        setTaggingRun((count) => count + 1)
+      }
       await mutateQuestion()
       setTimeout(() => {
         setStatus("success")
@@ -205,6 +208,8 @@ export default function Page() {
           status={status}
           onClearErrors={() => setErrors({})}
         />
+
+        {taggingRun > 0 && <TaggingRunNotice key={taggingRun} questionId={lookupId} />}
       </div>
     </div>
   )
