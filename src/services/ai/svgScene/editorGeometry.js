@@ -126,6 +126,21 @@ export function shapeFor(tool, from, to) {
     }
     case "text":
       return { type: "text", at: ref(from), text: "Text", anchor: "middle", size: 18 }
+    // 3D: drag a box on screen; the solid stands on its bottom edge.
+    case "cuboid": {
+      const [x1, y1] = q || [p[0] + 140, p[1] - 100]
+      const w = Math.max(10, round(Math.abs(x1 - p[0]))), h = Math.max(10, round(Math.abs(y1 - p[1])))
+      return { type: "cuboid", at: [round(Math.min(p[0], x1)), round(Math.max(p[1], y1))], w, h, d: round(Math.min(w, h) * 0.8) }
+    }
+    case "cylinder":
+    case "cone": {
+      const [x1, y1] = q || [p[0] + 100, p[1] - 130]
+      return { type: tool, at: [round((p[0] + x1) / 2), round(Math.max(p[1], y1))], r: Math.max(5, round(Math.abs(x1 - p[0]) / 2)), h: Math.max(10, round(Math.abs(y1 - p[1]))) }
+    }
+    case "sphere":
+      return { type: "sphere", center: ref(from), r: q ? Math.max(5, round(Math.hypot(q[0] - p[0], q[1] - p[1]))) : 60 }
+    case "pipe":
+      return { type: "pipe", points: [ref(from), q ? ref(to) : [round(p[0] + 200), round(p[1])]], r: 14 }
     default:
       return null
   }

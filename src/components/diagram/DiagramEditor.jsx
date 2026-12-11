@@ -11,9 +11,9 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import {
-  Check, ChevronDown, ChevronsDown, ChevronsUp, ChevronUp, Circle, Copy, Egg, Eye, EyeOff, Grid3x3, Group, Hand,
-  Loader2, Lock, LockOpen, Magnet, Maximize, Minus, MousePointer2, MoveRight, Redo2, RotateCcw, Sparkles, Square,
-  Trash2, Triangle, Type, Undo2, Ungroup, X, ZoomIn, ZoomOut,
+  Box, Check, ChevronDown, ChevronsDown, ChevronsUp, ChevronUp, Circle, Copy, Egg, Eye, EyeOff, Grid3x3, Group, Hand,
+  Cone, Cylinder, Globe, Loader2, Lock, LockOpen, Magnet, Maximize, Minus, MousePointer2, MoveRight, Redo2, RotateCcw, Sparkles, Square,
+  Spline, Trash2, Triangle, Type, Undo2, Ungroup, X, ZoomIn, ZoomOut,
 } from "lucide-react"
 
 import * as M from "@/services/ai/svgScene/model"
@@ -34,7 +34,14 @@ const TOOLS = [
   { id: "ellipse", label: "Ellipse", key: "E", Icon: Egg },
   { id: "rect", label: "Rectangle", key: "R", Icon: Square },
   { id: "triangle", label: "Triangle", key: "P", Icon: Triangle },
+  { id: "cuboid", label: "Box (3D)", key: "B", Icon: Box, divider: true },
+  { id: "cylinder", label: "Cylinder (3D)", key: "Y", Icon: Cylinder },
+  { id: "cone", label: "Cone (3D)", key: "N", Icon: Cone },
+  { id: "sphere", label: "Sphere (3D)", key: "O", Icon: Globe },
+  { id: "pipe", label: "Pipe", key: "I", Icon: Spline },
 ]
+const SOLIDS = new Set(["cuboid", "prism", "pyramid", "cylinder", "cone"])
+const ROUND_3D = new Set(["sphere", "hemisphere"])
 const TOOL_BY_KEY = Object.fromEntries(TOOLS.map((tool) => [tool.key.toLowerCase(), tool.id]))
 const TOKEN_SWATCHES = [
   { value: "line", label: "Line colour (theme)" },
@@ -648,8 +655,9 @@ export function DiagramEditor({ history, onHistory, onDone, onDiscard, subjectId
 
       <div className="flex min-h-0 flex-1">
         {/* Tools */}
-        <div className="flex w-12 shrink-0 flex-col items-center gap-1 border-r border-[#3b2a22]/60 py-2" role="toolbar" aria-label="Tools">
-          {TOOLS.map(({ id, label, key, Icon }) => (
+        <div className="flex w-12 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-[#3b2a22]/60 py-2" role="toolbar" aria-label="Tools">
+          {TOOLS.map(({ id, label, key, Icon, divider }) => [
+            divider ? <span key={`${id}-divider`} className="my-1 h-px w-7 bg-[#3b2a22]" /> : null,
             <button
               key={id}
               type="button"
@@ -661,8 +669,8 @@ export function DiagramEditor({ history, onHistory, onDone, onDiscard, subjectId
               className={cn(iconButton, tool === id && "bg-[#c8864a]/20 text-[#f0c99e]")}
             >
               <Icon className="size-4" />
-            </button>
-          ))}
+            </button>,
+          ])}
         </div>
 
         {/* Canvas */}
@@ -936,6 +944,7 @@ function Properties({ scene, ids, layout, focusText, onFocused, update, push }) 
   }
 
   const autoFocus = Boolean(el && focusText === el.id)
+  const is3d = el && (SOLIDS.has(el.type) || ROUND_3D.has(el.type) || el.type === "pipe")
   const sharedRefs = el ? M.handlesFor(scene, el, layout[el.id]).filter((h) => h.kind === "ref" && h.shared) : []
 
   return (
@@ -971,7 +980,7 @@ function Properties({ scene, ids, layout, focusText, onFocused, update, push }) 
       ) : (
         <>
           <ColourPicker label="Stroke" allowNone value={first.stroke ?? "line"} onChange={set("stroke", "Stroke colour", "stroke")} />
-          {has("polygon", "circle", "ellipse", "rect", "path", "region", "polyline", "curve") && (
+          {has("polygon", "circle", "ellipse", "rect", "path", "region", "polyline", "curve", ...SOLIDS, ...ROUND_3D, "pipe") && (
             <ColourPicker label="Fill" allowNone value={first.fill ?? (first.type === "region" ? "accent" : "none")} onChange={set("fill", "Fill colour", "fill")} />
           )}
           <div className="grid grid-cols-2 gap-2">
@@ -993,6 +1002,12 @@ function Properties({ scene, ids, layout, focusText, onFocused, update, push }) 
           onChange={(event) => update({ opacity: Number(event.target.value) }, "Opacity", "opacity")} className="accent-[#c8864a]" />
       </label>
 
+      {el && is3d && <Solid3dFields el={el} update={update} />}
+      {el && ["circle", "ellipse", "rect", "polygon"].includes(el.type) && (
+        <Choice label="3D shading" value={typeof el.shade === "string" ? el.shade : "none"}
+          options={[["none", "Flat"], ["ball", "Ball (sphere)"], ["cylinder", "Upright cylinder"], ["tube", "Lying tube"], ["linear", "Soft top light"]]}
+          onChange={(v) => update({ shade: v === "none" ? undefined : v }, "Shading")} />
+      )}
       {el && (
         <div className="grid grid-cols-2 gap-2">
           {el.type === "circle" && el.through === undefined && <NumberField label="Radius" value={el.r} min={1} onCommit={(r) => update({ r }, "Radius")} />}
@@ -1026,5 +1041,94 @@ function Properties({ scene, ids, layout, focusText, onFocused, update, push }) 
           onCommit={(name) => push(M.updateElement(scene, el.id, { name: name.trim() ? name.trim().slice(0, 60) : undefined }), "Rename")} />
       )}
     </section>
+  )
+}
+
+// ------------------------------------------------------------------ 3D fields
+
+const VIEW_OPTIONS = [["", "Scene default"], ["oblique", "Oblique (textbook)"], ["isometric", "Isometric"], ["dimetric", "Dimetric"], ["front", "Front"]]
+
+function Solid3dFields({ el, update }) {
+  const solid = SOLIDS.has(el.type)
+  const round = el.type === "cylinder" || el.type === "cone"
+  const container = el.type === "cuboid" || el.type === "cylinder" || el.type === "prism"
+  const shaded = el.shade === true || el.shade === "true"
+  const glass = el.material === "glass"
+  const dims = {
+    cuboid: [["w", "Width"], ["h", "Height"], ["d", "Depth"]],
+    prism: [["d", "Length"]],
+    pyramid: [["w", "Base width"], ["d", "Base depth"], ["h", "Height"]],
+    cylinder: [["r", "Radius"], ["r_top", "Top radius"], ["h", "Height"]],
+    cone: [["r", "Radius"], ["h", "Height"]],
+    sphere: [["r", "Radius"]],
+    hemisphere: [["r", "Radius"]],
+    pipe: [["r", "Pipe radius"]],
+  }[el.type] || []
+  const check = (key, label, value, title) => (
+    <label className="flex items-center gap-2 text-[12px] text-[#c4b5a8]" title={title}>
+      <input type="checkbox" checked={Boolean(value)} onChange={(event) => update({ [key]: event.target.checked ? true : undefined }, label)} className="accent-[#c8864a]" />
+      {label}
+    </label>
+  )
+  return (
+    <div className="grid gap-2 rounded-lg border border-[#3b2a22]/60 p-2">
+      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#8c8178]">3D</p>
+      <div className="grid grid-cols-2 gap-2">
+        {dims.map(([key, label]) => (
+          <NumberField key={key} label={label} value={el[key] ?? (key === "r_top" ? el.r ?? 50 : "")} min={key === "r_top" ? 0 : 1} max={5000}
+            onCommit={(value) => update({ [key]: value }, label)} />
+        ))}
+        {el.type === "pyramid" && <NumberField label="Base sides" value={el.sides ?? 4} min={3} max={12} onCommit={(sides) => update({ sides: Math.round(sides) }, "Sides")} />}
+      </div>
+      {(solid || el.type !== "pipe") && (
+        <div className="grid grid-cols-2 gap-2">
+          <Choice label="View" value={el.view || ""} options={VIEW_OPTIONS} onChange={(v) => update({ view: v || undefined }, "3D view")} />
+          {round ? (
+            <Choice label="Lies along" value={el.axis || "y"} options={[["y", "Upright"], ["x", "Left–right"], ["z", "Into the page"]]} onChange={(v) => update({ axis: v === "y" ? undefined : v }, "Axis")} />
+          ) : solid ? (
+            <NumberField label="Turn (°)" value={el.spin ?? 0} min={-360} max={360} onCommit={(spin) => update({ spin: spin || undefined }, "Turn")} />
+          ) : null}
+          {solid && !round && <NumberField label="Tilt (°)" value={el.tilt ?? 0} min={-360} max={360} onCommit={(tilt) => update({ tilt: tilt || undefined }, "Tilt")} />}
+        </div>
+      )}
+      {el.type === "pipe" ? (
+        <>
+          {check("smooth", "Smooth bends", el.smooth)}
+          <label className="flex items-center gap-2 text-[12px] text-[#c4b5a8]">
+            <input type="checkbox" checked={el.shade !== false} onChange={(event) => update({ shade: event.target.checked ? undefined : false }, "Shading")} className="accent-[#c8864a]" />
+            Shaded (round look)
+          </label>
+          <Choice label="Ends" value={el.ends || "open"} options={[["open", "Open"], ["closed", "Closed"], ["none", "Plain"]]} onChange={(v) => update({ ends: v === "open" ? undefined : v }, "Pipe ends")} />
+        </>
+      ) : (
+        <>
+          {check("shade", "Shaded (lit solid)", shaded)}
+          <div className="grid grid-cols-2 gap-2">
+            <Choice label="Hidden edges" value={el.hidden_edges || ""} options={[["", "Automatic"], ["dashed", "Dashed"], ["faint", "Faint"], ["solid", "Solid"], ["none", "Hidden"]]}
+              onChange={(v) => update({ hidden_edges: v || undefined }, "Hidden edges")} />
+            <Choice label="Material" value={el.material || "solid"} options={[["solid", "Solid"], ["glass", "Glass"]]} onChange={(v) => update({ material: v === "solid" ? undefined : v }, "Material")} />
+          </div>
+          {ROUND_3D.has(el.type) && el.type === "sphere" && check("equator", "Show equator", el.equator ?? !shaded)}
+          {container && check("open_top", "Open top (container)", el.open_top)}
+          {container && (glass || el.open_top) && (
+            <>
+              <label className="grid gap-1 text-[11px] text-[#8c8178]">
+                Liquid level {Math.round((Number(el.liquid) || 0) * 100)}%
+                <input type="range" min={0} max={1} step={0.05} value={Number(el.liquid) || 0}
+                  onChange={(event) => update({ liquid: Number(event.target.value) || undefined }, "Liquid level", "liquid")} className="accent-[#c8864a]" />
+              </label>
+              {Number(el.liquid) > 0 && <ColourPicker label="Liquid colour" value={el.liquid_fill ?? "accent"} onChange={(v) => update({ liquid_fill: v }, "Liquid colour", "liquid_fill")} />}
+            </>
+          )}
+          {solid && (
+            <TextField label="Corner labels (comma separated, e.g. A, B, C, D, E, F, G, H)" value={(el.vertex_labels || []).join(", ")}
+              onCommit={(text) => {
+                const names = text.split(",").map((t) => t.trim()).filter(Boolean).slice(0, 60)
+                update({ vertex_labels: names.length ? names : undefined }, "Corner labels")
+              }} />
+          )}
+        </>
+      )}
+    </div>
   )
 }

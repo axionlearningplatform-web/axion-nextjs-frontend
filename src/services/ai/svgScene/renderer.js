@@ -7,6 +7,14 @@
 // Colours are theme tokens (CSS variables) so one SVG works in light and dark mode:
 //   --diagram-line, --diagram-text, --diagram-fill, --diagram-accent, --diagram-muted, --diagram-bg
 // Pass palette: "print" to get literal colours (used to rasterise a render for the model to check).
+//
+// 3D: solids (cuboid, prism, pyramid, cylinder/frustum, cone) are projected, hidden-edge tested and lit
+// in solids.js; spheres, hemispheres and pipes are drawn here. Shading uses white/black gradient
+// overlays on top of the theme colour, so it works in light and dark mode.
+
+import {
+  analyseSolid, chainEdges, convexHull, dimensionHandles, orientation, SOLID_TYPES, solidMesh, surfaceGradient, surfaceOutline, toneOverlay, viewFor,
+} from "./solids.js"
 
 const TOKENS = ["line", "text", "fill", "accent", "muted", "bg"]
 const PRINT = { line: "#1f1b18", text: "#1f1b18", fill: "#e9e2da", accent: "#c8642a", muted: "#8a8079", bg: "#ffffff" }
@@ -170,7 +178,18 @@ const FONTS = {
 }
 // Objects whose rotation is a visual transform (their geometry has no shared points).
 export const TRANSFORM_ROTATABLE = new Set(["text", "rect", "path"])
-const HIT_TYPES = new Set(["line", "polyline", "polygon", "circle", "ellipse", "arc", "rect", "curve", "path", "function", "angle", "axes"])
+const HIT_TYPES = new Set(["line", "polyline", "polygon", "circle", "ellipse", "arc", "rect", "curve", "path", "function", "angle", "axes",
+  "cuboid", "prism", "pyramid", "cylinder", "cone", "sphere", "hemisphere", "pipe"])
+const POINT_NAME = /^[A-Za-z][A-Za-z0-9_'′-]{0,31}$/
+// 2D shading presets ("shade" on circles, ellipses, rectangles and polygons): white/black overlays.
+const SHADES = {
+  sphere: { kind: "radial", attrs: { cx: 0.5, cy: 0.5, r: 0.5, fx: 0.34, fy: 0.3 }, stops: [[0, "#ffffff", 0.7], [0.28, "#ffffff", 0.2], [0.62, "#000000", 0.04], [1, "#000000", 0.5]] },
+  cylinder: { kind: "linear", attrs: { x1: 0, y1: 0, x2: 1, y2: 0 }, stops: [[0, "#000000", 0.42], [0.3, "#ffffff", 0.3], [0.5, "#ffffff", 0.06], [1, "#000000", 0.5]] },
+  tube: { kind: "linear", attrs: { x1: 0, y1: 0, x2: 0, y2: 1 }, stops: [[0, "#000000", 0.35], [0.3, "#ffffff", 0.3], [0.5, "#ffffff", 0.06], [1, "#000000", 0.5]] },
+  linear: { kind: "linear", attrs: { x1: 0, y1: 0, x2: 0, y2: 1 }, stops: [[0, "#ffffff", 0.32], [1, "#000000", 0.38]] },
+}
+SHADES.ball = SHADES.sphere
+const truthy = (v) => v === true || v === "true"
 const SAFE_ID = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
 
 /** "x_1", "v^{2}", "F_{net}" → runs with a baseline shift (-1 sub, 1 sup). Plain text is one run. */
@@ -226,6 +245,17 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
     if (c && typeof c.name === "string") constructions.set(c.name, c)
   })
   const fixed = scene.points && typeof scene.points === "object" ? scene.points : {}
+  // Solids' vertex_labels become point names (so a line can join A to G across a cuboid).
+  const vertexNames = new Map()
+  elements.forEach((el) => {
+    if (!el || !SOLID_TYPES.has(el.type) || !Array.isArray(el.vertex_labels)) return
+    el.vertex_labels.slice(0, 60).forEach((name, index) => {
+      if (typeof name === "string" && POINT_NAME.test(name) && fixed[name] === undefined && !constructions.has(name) && !vertexNames.has(name)) {
+        vertexNames.set(name, { el, index })
+      }
+    })
+  })
+  const solidCache = new Map()
 
   // --- colour / style
   const colour = (value, fallbackToken) => {
@@ -293,6 +323,7 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
     let p = null
     if (fixed[ref] !== undefined) p = point(fixed[ref])
     else if (constructions.has(ref)) p = construct(constructions.get(ref))
+    else if (vertexNames.has(ref)) { const { el, index } = vertexNames.get(ref); p = solidVertex(el, index) }
     else warn(`Unknown point "${ref}".`)
     resolving.delete(ref)
     resolved.set(ref, p)
@@ -352,8 +383,37 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
       if (!hits.length) warn(`"${c.name}": these shapes don't intersect.`)
       return pick(hits, c.pick)
     }
+    if (type === "vertex") {
+      const el = byId.get(c.solid)
+      if (!el || !SOLID_TYPES.has(el.type)) { warn(`"${c.name}": "${String(c.solid).slice(0, 30)}" is not a 3D solid.`); return null }
+      const index = typeof c.vertex === "string" && Array.isArray(el.vertex_labels) ? el.vertex_labels.indexOf(c.vertex) : num(c.index ?? c.vertex, -1)
+      return solidVertex(el, Math.round(index))
+    }
     warn(`Unknown construction type "${type}".`)
     return null
+  }
+
+  // --- 3D solids (projected and analysed once per element)
+  function solidAnalysis(el) {
+    if (solidCache.has(el)) return solidCache.get(el)
+    solidCache.set(el, null) // cycle guard
+    const at = point(el.at)
+    const mesh = at ? solidMesh(el) : null
+    let result = null
+    if (mesh) {
+      const view = viewFor(el, scene.view3d, { round: el.type === "cylinder" || el.type === "cone" })
+      const orient = orientation(el)
+      const open = truthy(el.open_top) ? ["top"] : []
+      result = { at, mesh, view, orient, open, analysis: analyseSolid(mesh, view, orient, at, { open }) }
+    }
+    solidCache.set(el, result)
+    return result
+  }
+  function solidVertex(el, index) {
+    const solid = solidAnalysis(el)
+    if (!solid || !(index >= 0)) return null
+    const vertex = solid.analysis.labelOrder[index]
+    return vertex === undefined ? null : solid.analysis.points[vertex]
   }
 
   // --- drawing helpers
@@ -551,15 +611,228 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
     out.push(`<path d="${d}" ${attrs}/>` + arrows(el, first[0], first[1], last[last.length - 1], last[last.length - 2], stroke, width))
   }
 
+  // --- shading
+  let gradients = 0
+  function gradient(spec) {
+    const id = `${uid}-g${gradients++}`
+    const stops = spec.stops.map(([offset, colourValue, alpha]) =>
+      `<stop offset="${fmt(clamp(offset, 0, 1))}" stop-color="${colourValue}" stop-opacity="${fmt(clamp(alpha, 0, 1))}"/>`).join("")
+    const units = spec.units || "objectBoundingBox"
+    const attrs = Object.entries(spec.attrs).map(([key, value]) => `${key}="${fmt(value)}"`).join(" ")
+    defs.push(spec.kind === "radial"
+      ? `<radialGradient id="${id}" gradientUnits="${units}" ${attrs}>${stops}</radialGradient>`
+      : `<linearGradient id="${id}" gradientUnits="${units}" ${attrs}>${stops}</linearGradient>`)
+    return `url(#${id})`
+  }
+  /** An unstyled copy of a 2D shape filled with a shading preset (or "" when there is none). */
+  function shadeOverlay(el, shape) {
+    const preset = typeof el.shade === "string" ? SHADES[el.shade] : null
+    if (!preset || !shape) return ""
+    return shape.replace("/>", ` fill="${gradient(preset)}" stroke="none"/>`)
+  }
+  const pointsAttr = (pts) => pts.map((p) => `${fmt(p[0])},${fmt(p[1])}`).join(" ")
+  const segmentsPath = (edges) => chainEdges(edges).map((line) => `M ${line.map((p) => `${fmt(p[0])} ${fmt(p[1])}`).join(" L ")}`).join(" ")
+  function onSegment(p, a, b) {
+    const l2 = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2
+    if (l2 < 1e-9) return dist(p, a) < 0.6
+    const t = ((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / l2
+    if (t < -0.01 || t > 1.01) return false
+    return dist(p, [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]) < 0.6
+  }
+  let hitHull = null
+
+  /** Faces of one analysed solid: curved surfaces as one gradient-filled outline, flat faces lit individually. */
+  function solidFaces(analysis, faces, fill, { shade, alpha = 1, darken = 0 }) {
+    const items = []
+    const groups = new Map()
+    for (const face of faces) {
+      if (face.smooth) {
+        if (!groups.has(face.smooth)) groups.set(face.smooth, [])
+        groups.get(face.smooth).push(face)
+      } else items.push({ depth: face.depth, faces: [face] })
+    }
+    for (const [group, list] of groups) {
+      const wanted = new Set(list)
+      const outline = surfaceOutline(analysis, group, (f) => wanted.has(f))
+      if (outline) items.push({ depth: list.reduce((s, f) => s + f.depth, 0) / list.length, outline: outline.points, faces: list })
+      else list.forEach((face) => items.push({ depth: face.depth, faces: [face] }))
+    }
+    items.sort((a, b) => b.depth - a.depth) // far first
+    const fillAttr = `fill="${fill}"${alpha < 1 ? ` fill-opacity="${fmt(alpha)}"` : ""} stroke="none"`
+    let s = ""
+    for (const item of items) {
+      const pts = item.outline || item.faces[0].pts
+      s += `<polygon points="${pointsAttr(pts)}" ${fillAttr}/>`
+      if (darken) s += `<polygon points="${pointsAttr(pts)}" fill="#000000" fill-opacity="${fmt(darken)}" stroke="none"/>`
+      if (!shade) continue
+      if (item.outline) {
+        const g = surfaceGradient(item.faces)
+        if (g) {
+          const url = gradient({
+            kind: "linear", units: "userSpaceOnUse",
+            attrs: { x1: g.from[0], y1: g.from[1], x2: g.to[0], y2: g.to[1] },
+            stops: g.stops.map((stop) => { const o = toneOverlay(stop.tone); return [stop.offset, o.colour, o.alpha * alpha ** 0.5] }),
+          })
+          s += `<polygon points="${pointsAttr(pts)}" fill="${url}" stroke="none"/>`
+          continue
+        }
+      }
+      const o = toneOverlay(item.faces[0].tone)
+      s += `<polygon points="${pointsAttr(pts)}" fill="${o.colour}" fill-opacity="${fmt(o.alpha * alpha ** 0.5)}" stroke="none"/>`
+    }
+    return s
+  }
+
+  function drawSolid(el) {
+    const solid = solidAnalysis(el)
+    if (!solid) { warn(`A ${el.type} without a valid position ("at") was skipped.`); return }
+    const { analysis, mesh, view, orient, open, at } = solid
+    const glass = el.material === "glass"
+    const shade = truthy(el.shade) || glass
+    const fillName = el.fill ?? (shade ? "muted" : "none")
+    const fill = colour(fillName, "muted")
+    const hasFill = fill !== "none"
+    const stroke = colour(el.stroke ?? "line", "line")
+    const width = clamp(num(el.width, 1.8), 0.25, 12)
+    const hiddenStyle = ["dashed", "none", "solid", "faint"].includes(el.hidden_edges) ? el.hidden_edges : glass ? "faint" : shade || hasFill ? "none" : "dashed"
+    const faceAlpha = glass ? 0.16 : clamp(num(el.fill_opacity, 1), 0.05, 1)
+    let s = ""
+    // Inside of an open container (seen through the opening), darker.
+    if (open.length && hasFill) s += solidFaces(analysis, analysis.faces.filter((f) => !f.front), fill, { shade: false, alpha: faceAlpha, darken: glass ? 0 : 0.3 })
+    // Liquid in a container: the same solid filled up to the level.
+    const level = clamp(num(el.liquid, 0), 0, 1)
+    if (level > 0 && (glass || open.length) && ["cuboid", "cylinder", "prism"].includes(el.type)) {
+      const liquidMesh = el.type === "prism"
+        ? null
+        : solidMesh(el, { h: mesh.height * level, ...(el.type === "cylinder" && el.r_top !== undefined ? { r_top: num(el.r, 50) + (num(el.r_top, num(el.r, 50)) - num(el.r, 50)) * level } : {}) })
+      if (liquidMesh) {
+        const liquid = analyseSolid(liquidMesh, view, orient, at)
+        const liquidFill = colour(el.liquid_fill ?? "accent", "accent")
+        s += solidFaces(liquid, liquid.faces.filter((f) => f.front), liquidFill, { shade: true, alpha: 0.6 })
+        const surface = liquid.faces.find((f) => f.role === "top")
+        if (surface) s += `<polygon points="${pointsAttr(surface.pts)}" fill="#ffffff" fill-opacity="0.12" stroke="${liquidFill}" stroke-width="${fmt(Math.max(0.6, width * 0.6))}"/>`
+      }
+    }
+    if (hasFill) s += solidFaces(analysis, analysis.faces.filter((f) => f.front), fill, { shade, alpha: faceAlpha })
+    // Edges: hidden ones (dashed, faint or none), then visible ones on top.
+    const visible = analysis.edges.filter((e) => e.state === "visible" && dist(e.p, e.q) > 0.3)
+    const hidden = analysis.edges.filter((e) => e.state === "hidden" && dist(e.p, e.q) > 0.6 &&
+      !visible.some((v) => onSegment(e.p, v.p, v.q) && onSegment(e.q, v.p, v.q)))
+    const base = `fill="none" stroke="${stroke}" stroke-width="${fmt(width)}" stroke-linecap="round" stroke-linejoin="round"`
+    if (hidden.length && hiddenStyle !== "none") {
+      const style = hiddenStyle === "dashed" ? ` stroke-dasharray="${fmt(width * 3.2)} ${fmt(width * 2.6)}"` : hiddenStyle === "faint" ? ' opacity="0.35"' : ""
+      s += `<path d="${segmentsPath(hidden)}" ${base}${style}/>`
+    }
+    if (visible.length) s += `<path d="${segmentsPath(visible)}" ${base}/>`
+    out.push(s)
+    analysis.points.forEach((p) => grow(p, width))
+    // Vertex labels, pushed outward from the middle of the solid.
+    if (Array.isArray(el.vertex_labels)) {
+      const centre = analysis.hull.reduce((m, p) => [m[0] + p[0] / analysis.hull.length, m[1] + p[1] / analysis.hull.length], [0, 0])
+      const size = clamp(num(el.label_size, 15), 6, 48)
+      el.vertex_labels.slice(0, 60).forEach((name, index) => {
+        const vertex = analysis.points[analysis.labelOrder[index]]
+        if (!vertex || typeof name !== "string" || !name.trim()) return
+        const d = dist(vertex, centre) || 1
+        const gap = size * 0.85 + 3
+        out.push(textNode([vertex[0] + ((vertex[0] - centre[0]) / d) * gap, vertex[1] + ((vertex[1] - centre[1]) / d) * gap], { text: name, size }))
+      })
+    }
+    geom = { at, dims: dimensionHandles(mesh, view, orient, at) }
+    hitHull = analysis.hull
+  }
+
+  function drawSphere(el, hemisphere) {
+    const c = point(el.center)
+    const r = clamp(num(el.r, 50), 1, 5000)
+    if (!c) { warn(`A ${el.type} without a valid centre was skipped.`); return }
+    const view = viewFor(el, scene.view3d)
+    const ry = r * view.ellipse
+    const glass = el.material === "glass"
+    const shade = truthy(el.shade) || glass
+    const fill = colour(el.fill ?? (shade ? "muted" : "none"), "muted")
+    const stroke = colour(el.stroke ?? "line", "line")
+    const width = clamp(num(el.width, 1.8), 0.25, 12)
+    const lineStyle = !shade && fill === "none"
+    const showHidden = el.hidden_edges ? el.hidden_edges !== "none" : lineStyle
+    const base = `fill="none" stroke="${stroke}" stroke-width="${fmt(width)}" stroke-linecap="round" stroke-linejoin="round"`
+    const dash = ` stroke-dasharray="${fmt(width * 3.2)} ${fmt(width * 2.6)}"`
+    const alpha = glass ? ' fill-opacity="0.18"' : ""
+    const [x0, x1, cy] = [fmt(c[0] - r), fmt(c[0] + r), fmt(c[1])]
+    let s = ""
+    if (!hemisphere) {
+      const disc = `<circle cx="${fmt(c[0])}" cy="${fmt(c[1])}" r="${fmt(r)}"/>`
+      if (fill !== "none") s += disc.replace("/>", ` fill="${fill}"${alpha} stroke="none"/>`)
+      if (shade) s += disc.replace("/>", ` fill="${gradient(SHADES.sphere)}" stroke="none"/>`)
+      s += disc.replace("/>", ` ${base}/>`)
+      if (el.equator ?? lineStyle) {
+        s += `<path d="M ${x0} ${cy} A ${fmt(r)} ${fmt(ry)} 0 0 0 ${x1} ${cy}" ${base}/>`
+        if (showHidden) s += `<path d="M ${x0} ${cy} A ${fmt(r)} ${fmt(ry)} 0 0 1 ${x1} ${cy}" ${base}${dash}/>`
+      }
+      grow(c, r + width)
+      hitHull = convexHull([...Array(16).keys()].map((i) => polar(c, r, i * 22.5)))
+    } else {
+      // A dome on its flat face: the top half of the sphere plus the front half of the base.
+      const dome = `M ${x0} ${cy} A ${fmt(r)} ${fmt(r)} 0 0 1 ${x1} ${cy} A ${fmt(r)} ${fmt(ry)} 0 0 1 ${x0} ${cy} Z`
+      if (fill !== "none") s += `<path d="${dome}" fill="${fill}"${alpha} stroke="none"/>`
+      if (shade) s += `<path d="${dome}" fill="${gradient(SHADES.sphere)}" stroke="none"/>`
+      s += `<path d="${dome}" ${base}/>`
+      if (showHidden) s += `<path d="M ${x0} ${cy} A ${fmt(r)} ${fmt(ry)} 0 0 1 ${x1} ${cy}" ${base}${dash}/>`
+      grow([c[0] - r, c[1] - r], width); grow([c[0] + r, c[1] + ry], width)
+      hitHull = convexHull([...[...Array(9).keys()].map((i) => polar(c, r, i * 22.5)), [c[0], c[1] + ry]])
+    }
+    out.push(s)
+    geom = { center: c, r }
+  }
+
+  function drawPipe(el) {
+    const pts = (el.points || []).map(point).filter(Boolean)
+    if (pts.length < 2) { warn("A pipe needs at least 2 points."); return }
+    const r = clamp(num(el.r, 12), 1, 500)
+    const width = clamp(num(el.width, 1.6), 0.25, 12)
+    const fill = colour(el.fill ?? "muted", "muted")
+    const stroke = colour(el.stroke ?? "line", "line")
+    const d = truthy(el.smooth) ? smoothPath(pts) : `M ${pts.map((p) => `${fmt(p[0])} ${fmt(p[1])}`).join(" L ")}`
+    const layer = (paint, w, opacity = 1) =>
+      `<path d="${d}" fill="none" stroke="${paint}" stroke-width="${fmt(w)}" stroke-linecap="butt" stroke-linejoin="round"${opacity < 1 ? ` opacity="${fmt(opacity)}"` : ""}/>`
+    let s = layer(stroke, 2 * r + 2 * width) + layer(fill, 2 * r)
+    // Round-pipe shading: darker edges, lighter middle, a thin highlight.
+    if (el.shade !== false && el.shade !== "false") {
+      // Many thin steps so the bands read as a smooth curve.
+      s += layer("#000000", 2 * r, 0.3)
+      ;[[1.8, 0.28], [1.6, 0.28], [1.4, 0.3], [1.2, 0.32]].forEach(([k, a]) => { s += layer(fill, k * r, a) })
+      ;[[1.0, 0.05], [0.8, 0.06], [0.6, 0.07], [0.42, 0.09], [0.26, 0.12]].forEach(([k, a]) => { s += layer("#ffffff", k * r, a) })
+    }
+    const ends = ["open", "closed", "none"].includes(el.ends) ? el.ends : "open"
+    if (ends !== "none") {
+      for (const [tip, before] of [[pts[0], pts[1]], [pts[pts.length - 1], pts[pts.length - 2]]]) {
+        const angle = (Math.atan2(tip[1] - before[1], tip[0] - before[0]) * 180) / Math.PI
+        const cap = (rx, ryValue) => `<ellipse cx="${fmt(tip[0])}" cy="${fmt(tip[1])}" rx="${fmt(rx)}" ry="${fmt(ryValue)}" transform="rotate(${fmt(angle)} ${fmt(tip[0])} ${fmt(tip[1])})"/>`
+        s += cap(r * 0.34, r).replace("/>", ` fill="${fill}" stroke="${stroke}" stroke-width="${fmt(width)}"/>`)
+        s += ends === "open"
+          ? cap(r * 0.24, r * 0.74).replace("/>", ' fill="#000000" fill-opacity="0.45" stroke="none"/>')
+          : cap(r * 0.34, r).replace("/>", ' fill="#ffffff" fill-opacity="0.14" stroke="none"/>')
+      }
+    }
+    out.push(s)
+    pts.forEach((p) => grow(p, r + width))
+    geom = { points: (el.points || []).map(point) }
+  }
+
   // --- elements (array order = layer order; axes are resolved first so graph points work everywhere)
   for (const el of elements) {
     if (!el || typeof el !== "object" || el.hidden) continue
     const start = out.length
     elBounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }
     geom = null
+    hitHull = null
     try {
       switch (el.type) {
         case "axes": drawAxes(el); break
+        case "cuboid": case "prism": case "pyramid": case "cylinder": case "cone": drawSolid(el); break
+        case "sphere": drawSphere(el, false); break
+        case "hemisphere": drawSphere(el, true); break
+        case "pipe": drawPipe(el); break
         case "function": drawFunction(el); break
         case "line": {
           let p = point(el.from), q = point(el.to)
@@ -582,7 +855,7 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
           geom = { points: (el.points || []).map(point) }
           const list = pts.map((p) => `${fmt(p[0])},${fmt(p[1])}`).join(" ")
           out.push(`<${closed ? "polygon" : "polyline"} points="${list}" ${attrs}/>` +
-            (closed ? "" : arrows(el, pts[0], pts[1], pts[pts.length - 1], pts[pts.length - 2], stroke, width)))
+            (closed ? shadeOverlay(el, `<polygon points="${list}"/>`) : arrows(el, pts[0], pts[1], pts[pts.length - 1], pts[pts.length - 2], stroke, width)))
           break
         }
         case "circle": {
@@ -591,7 +864,8 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
           const { attrs } = strokeAttrs(el)
           grow(g.c, g.r)
           geom = { center: g.c, r: g.r }
-          out.push(`<circle cx="${fmt(g.c[0])}" cy="${fmt(g.c[1])}" r="${fmt(g.r)}" ${attrs}/>`)
+          const disc = `<circle cx="${fmt(g.c[0])}" cy="${fmt(g.c[1])}" r="${fmt(g.r)}"/>`
+          out.push(disc.replace("/>", ` ${attrs}/>`) + shadeOverlay(el, disc))
           break
         }
         case "ellipse": {
@@ -601,7 +875,8 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
           const { attrs } = strokeAttrs(el)
           grow(c, Math.max(rx, ry))
           geom = { center: c, rx, ry }
-          out.push(`<ellipse cx="${fmt(c[0])}" cy="${fmt(c[1])}" rx="${fmt(rx)}" ry="${fmt(ry)}" transform="rotate(${fmt(-num(el.rotate, 0))} ${fmt(c[0])} ${fmt(c[1])})" ${attrs}/>`)
+          const shape = `<ellipse cx="${fmt(c[0])}" cy="${fmt(c[1])}" rx="${fmt(rx)}" ry="${fmt(ry)}" transform="rotate(${fmt(-num(el.rotate, 0))} ${fmt(c[0])} ${fmt(c[1])})"/>`
+          out.push(shape.replace("/>", ` ${attrs}/>`) + shadeOverlay(el, shape))
           break
         }
         case "arc": {
@@ -626,7 +901,8 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
           const { attrs } = strokeAttrs(el)
           grow([x, y]); grow([x + w, y + h])
           geom = { x, y, w, h }
-          out.push(`<rect x="${fmt(Math.min(x, x + w))}" y="${fmt(Math.min(y, y + h))}" width="${fmt(Math.abs(w))}" height="${fmt(Math.abs(h))}" rx="${fmt(clamp(num(el.rx, 0), 0, 500))}" ${attrs}/>`)
+          const shape = `<rect x="${fmt(Math.min(x, x + w))}" y="${fmt(Math.min(y, y + h))}" width="${fmt(Math.abs(w))}" height="${fmt(Math.abs(h))}" rx="${fmt(clamp(num(el.rx, 0), 0, 500))}"/>`
+          out.push(shape.replace("/>", ` ${attrs}/>`) + shadeOverlay(el, shape))
           break
         }
         case "curve": {
@@ -749,7 +1025,9 @@ export function renderScene(scene, { palette = "css", annotate = false } = {}) {
             .replace(/ fill="[^"]*"/g, ' fill="none"')
             .replace(/ stroke-dasharray="[^"]*"/g, "")}</g>`
         : ""
-      out.push(`<g data-el="${id}"${transform ? ` transform="${transform}"` : ""}>${markup}${hit}</g>`)
+      // Solids can be picked anywhere inside their outline, not only on their edges.
+      const area = hitHull && hitHull.length >= 3 ? `<polygon points="${pointsAttr(hitHull)}" fill="transparent" stroke="none"/>` : ""
+      out.push(`<g data-el="${id}"${transform ? ` transform="${transform}"` : ""}>${area}${markup}${hit}</g>`)
     } else {
       out.push(transform ? `<g transform="${transform}">${markup}</g>` : markup)
     }

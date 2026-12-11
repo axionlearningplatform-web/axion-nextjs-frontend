@@ -21,7 +21,10 @@ import { renderScene, TRANSFORM_ROTATABLE } from "./renderer.js"
 
 export const SCENE_VERSION = 2
 export const ELEMENT_TYPES = ["line", "polyline", "polygon", "circle", "ellipse", "arc", "rect", "curve", "path",
-  "function", "axes", "angle", "text", "region"]
+  "function", "axes", "angle", "text", "region",
+  "cuboid", "prism", "pyramid", "cylinder", "cone", "sphere", "hemisphere", "pipe"]
+// 3D solids positioned by "at" (screen point of their local origin).
+export const SOLID_ELEMENT_TYPES = new Set(["cuboid", "prism", "pyramid", "cylinder", "cone"])
 export const ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
 export const POINT_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_'′-]{0,31}$/
 const MAX_ELEMENTS = 600
@@ -89,8 +92,10 @@ export function elementRefs(el) {
     case "arc": if (!el.circle) add(["center"], el.center); break
     case "text": add(["at"], el.at); break
     case "axes": add(["origin"], el.origin); break
-    case "polyline": case "polygon": case "curve":
+    case "polyline": case "polygon": case "curve": case "pipe":
       (Array.isArray(el.points) ? el.points : []).forEach((ref, i) => add(["points", i], ref)); break
+    case "cuboid": case "prism": case "pyramid": case "cylinder": case "cone": add(["at"], el.at); break
+    case "sphere": case "hemisphere": add(["center"], el.center); break
     case "angle": add(["vertex"], el.vertex); add(["from"], el.from); add(["to"], el.to); break
     default: break
   }
@@ -274,9 +279,14 @@ export function dependentsOf(scene, ids) {
   let changed = true
   while (changed) {
     changed = false
+    // A deleted solid takes its vertex-label point names with it.
+    for (const el of scene.elements || []) {
+      if (!gone.has(el.id) || !Array.isArray(el.vertex_labels)) continue
+      for (const name of el.vertex_labels) if (typeof name === "string" && !brokenPoints.has(name)) { brokenPoints.add(name); changed = true }
+    }
     for (const c of scene.constructions || []) {
       if (brokenPoints.has(c.name)) continue
-      const deps = [...(Array.isArray(c.of) ? c.of : []), c.circle, c.line, c.from].filter((v) => typeof v === "string")
+      const deps = [...(Array.isArray(c.of) ? c.of : []), c.circle, c.line, c.from, c.solid].filter((v) => typeof v === "string")
       if (deps.some((d) => gone.has(d) || brokenPoints.has(d))) { brokenPoints.add(c.name); changed = true }
     }
     for (const el of scene.elements || []) {
@@ -361,7 +371,8 @@ export function selectionFor(scene, id, single = false) {
   return scene.elements.filter((other) => other.group === el.group).map((other) => other.id)
 }
 
-const DUPLICABLE = new Set(["line", "polyline", "polygon", "circle", "ellipse", "arc", "rect", "curve", "path", "text"])
+const DUPLICABLE = new Set(["line", "polyline", "polygon", "circle", "ellipse", "arc", "rect", "curve", "path", "text",
+  "cuboid", "prism", "pyramid", "cylinder", "cone", "sphere", "hemisphere", "pipe"])
 
 /** Copies elements as independent objects (shared points become own coordinates), offset by `offset`. */
 export function duplicateElements(scene, ids, layout, offset = [20, 20]) {
@@ -375,6 +386,7 @@ export function duplicateElements(scene, ids, layout, offset = [20, 20]) {
     const el = clone(source)
     el.id = newId(next, el.type, taken)
     delete el.locked
+    delete el.vertex_labels // point names must stay unique
     if (el.name) el.name = `${el.name} copy`
     if (el.group) {
       if (!groupMap.has(el.group)) groupMap.set(el.group, `${el.group}_copy${created.length + 1}`)
@@ -412,7 +424,18 @@ export function handlesFor(scene, el, entry) {
   }
   switch (el.type) {
     case "line": refHandle(["from"], g.from); refHandle(["to"], g.to); break
-    case "polyline": case "polygon": case "curve": (g.points || []).forEach((p, i) => refHandle(["points", i], p)); break
+    case "polyline": case "polygon": case "curve": case "pipe": (g.points || []).forEach((p, i) => refHandle(["points", i], p)); break
+    case "sphere": case "hemisphere":
+      refHandle(["center"], g.center)
+      if (g.center && g.r) handles.push({ key: "radius", kind: "radius", x: g.center[0] + g.r, y: g.center[1] })
+      break
+    case "cuboid": case "prism": case "pyramid": case "cylinder": case "cone":
+      refHandle(["at"], g.at)
+      // Size handles slide along the solid's own (projected) axes.
+      for (const d of g.dims || []) {
+        handles.push({ key: `dim:${d.key}`, kind: "dim", dim: d.key, origin: d.origin, unit: d.unit, scale: d.scale, x: d.origin[0] + d.unit[0] * d.len, y: d.origin[1] + d.unit[1] * d.len })
+      }
+      break
     case "circle":
       refHandle(["center"], g.center)
       if (el.through !== undefined) {
@@ -494,6 +517,13 @@ export function applyHandle(snapshot, id, handle, pos, layout) {
       break
     }
     case "angle-r": if (g.vertex) el.r = Math.max(4, Math.min(200, round(dist(g.vertex, pos)))); break
+    case "dim": {
+      const u = handle.unit, uu = u[0] * u[0] + u[1] * u[1]
+      if (!(uu > 1e-9)) break
+      const t = ((pos[0] - handle.origin[0]) * u[0] + (pos[1] - handle.origin[1]) * u[1]) / uu
+      el[handle.dim] = Math.max(1, Math.min(5000, round(t * (handle.scale || 1))))
+      break
+    }
     default: break
   }
   return next
