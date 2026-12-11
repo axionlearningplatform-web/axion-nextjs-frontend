@@ -386,7 +386,7 @@ function PreviewPanelBase({
             {(stemVisuals || []).map((visual, index) => (
               visual.svg ? (
                 <DiagramSvg svg={visual.svg} key={visual.id || index} />
-              ) : (
+              ) : visual.kind === "svg" ? null : (
                 <TikzInlinePreview code={visual.code} key={visual.id || index} />
               )
             ))}
@@ -447,7 +447,7 @@ function PreviewPanelBase({
                       {(part.tikz_visuals || []).map((visual, visualIndex) => (
                         visual.svg ? (
                           <DiagramSvg svg={visual.svg} key={visual.id || visualIndex} />
-                        ) : (
+                        ) : visual.kind === "svg" ? null : (
                           <TikzInlinePreview code={visual.code} key={visual.id || visualIndex} />
                         )
                       ))}

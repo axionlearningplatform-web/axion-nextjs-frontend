@@ -1,0 +1,637 @@
+// SVG visuals (image → SVG): deterministic renderer.
+// Turns the model's JSON scene into SVG. Geometry the model only *describes* (intersections,
+// tangent points, feet of perpendiculars, angle marks, function plots, shaded overlaps) is computed
+// here exactly. Safety by construction: the model never supplies markup — only numbers, a small set
+// of keywords, escaped text, colours matching #rrggbb and path data matching a strict character set.
+//
+// Colours are theme tokens (CSS variables) so one SVG works in light and dark mode:
+//   --diagram-line, --diagram-text, --diagram-fill, --diagram-accent, --diagram-muted, --diagram-bg
+// Pass palette: "print" to get literal colours (used to rasterise a render for the model to check).
+
+const TOKENS = ["line", "text", "fill", "accent", "muted", "bg"]
+const PRINT = { line: "#1f1b18", text: "#1f1b18", fill: "#e9e2da", accent: "#c8642a", muted: "#8a8079", bg: "#ffffff" }
+const CSS_FALLBACK = { line: "#e8e4dc", text: "#eee9e4", fill: "#2a211b", accent: "#e0915a", muted: "#8f8378", bg: "#0d0d0b" }
+const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
+const PATH_DATA = /^[MmLlHhVvCcSsQqTtAaZz0-9eE.,\s+-]{1,20000}$/
+const LIMIT = 1e5
+const MAX_ELEMENTS = 600
+
+const fmt = (n) => (Math.round(n * 100) / 100).toString()
+const finite = (v) => typeof v === "number" && Number.isFinite(v) && Math.abs(v) < LIMIT
+const num = (v, fallback = null) => {
+  const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v
+  return finite(n) ? n : fallback
+}
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
+// Control characters are not valid XML (the server would reject the SVG), so they are dropped.
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g
+const escapeXml = (text) =>
+  String(text ?? "").replace(CONTROL, "").replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" })[c])
+const deg = (d) => (d * Math.PI) / 180
+// Screen angle convention: degrees counter-clockwise from +x as seen on screen (y points down).
+const polar = (c, r, angle) => [c[0] + r * Math.cos(deg(angle)), c[1] - r * Math.sin(deg(angle))]
+const angleOf = (from, to) => (Math.atan2(-(to[1] - from[1]), to[0] - from[0]) * 180) / Math.PI
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1])
+
+// ---------------------------------------------------------------- function plotting (safe parser)
+
+const FUNCS = { sin: Math.sin, cos: Math.cos, tan: Math.tan, sqrt: Math.sqrt, abs: Math.abs, exp: Math.exp, ln: Math.log, log: Math.log10, asin: Math.asin, acos: Math.acos, atan: Math.atan }
+
+/** Parses e.g. "2x^2 - 3sin(x) + e^(-x)" into f(x). Throws on anything else. */
+export function compileExpression(source) {
+  const text = String(source || "").replace(/\s+/g, "").replace(/\*\*/g, "^").replace(/π/g, "pi")
+  if (!text || text.length > 200) throw new Error("bad expression")
+  const tokens = text.match(/\d*\.?\d+(?:e[+-]?\d+)?|[a-z]+|[-+*/^()]/gi)
+  if (!tokens || tokens.join("") !== text) throw new Error("bad expression")
+  let i = 0
+  const peek = () => tokens[i]
+  const next = () => tokens[i++]
+  const startsFactor = (t) => t && (t === "(" || /^[\d.]/.test(t) || /^[a-z]/i.test(t))
+  function primary() {
+    const t = next()
+    if (t === undefined) throw new Error("bad expression")
+    if (/^[\d.]/.test(t)) { const v = Number(t); return () => v }
+    if (t === "(") { const e = expr(); if (next() !== ")") throw new Error("bad expression"); return e }
+    if (t === "x") return (x) => x
+    if (t === "pi") return () => Math.PI
+    if (t === "e") return () => Math.E
+    if (FUNCS[t]) { const arg = unary(); const f = FUNCS[t]; return (x) => f(arg(x)) }
+    throw new Error("bad expression")
+  }
+  function power() {
+    const base = primary()
+    if (peek() === "^") { next(); const exponent = unary(); return (x) => Math.pow(base(x), exponent(x)) }
+    return base
+  }
+  function unary() {
+    if (peek() === "-") { next(); const v = unary(); return (x) => -v(x) }
+    if (peek() === "+") { next(); return unary() }
+    return power()
+  }
+  function term() {
+    let left = unary()
+    while (peek() === "*" || peek() === "/" || startsFactor(peek())) {
+      const op = peek() === "*" || peek() === "/" ? next() : "*" // implicit multiplication: 2x, 3sin(x)
+      const right = unary(), l = left
+      left = op === "*" ? (x) => l(x) * right(x) : (x) => l(x) / right(x)
+    }
+    return left
+  }
+  function expr() {
+    let left = term()
+    while (peek() === "+" || peek() === "-") {
+      const op = next(), right = term(), l = left
+      left = op === "+" ? (x) => l(x) + right(x) : (x) => l(x) - right(x)
+    }
+    return left
+  }
+  const f = expr()
+  if (i !== tokens.length) throw new Error("bad expression")
+  return f
+}
+
+// ---------------------------------------------------------------- geometry
+
+function lineLine(a, b) {
+  const [p, q] = a, [r, s] = b
+  const d = (q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])
+  if (Math.abs(d) < 1e-9) return []
+  const t = ((r[0] - p[0]) * (s[1] - r[1]) - (r[1] - p[1]) * (s[0] - r[0])) / d
+  return [[p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]]
+}
+
+function lineCircle([p, q], { c, r }) {
+  const dx = q[0] - p[0], dy = q[1] - p[1]
+  const fx = p[0] - c[0], fy = p[1] - c[1]
+  const a = dx * dx + dy * dy, b = 2 * (fx * dx + fy * dy), k = fx * fx + fy * fy - r * r
+  const disc = b * b - 4 * a * k
+  if (a < 1e-12 || disc < -1e-6) return []
+  const root = Math.sqrt(Math.max(0, disc))
+  return [(-b - root) / (2 * a), (-b + root) / (2 * a)].map((t) => [p[0] + t * dx, p[1] + t * dy])
+}
+
+function circleCircle(a, b) {
+  const d = dist(a.c, b.c)
+  if (d < 1e-9 || d > a.r + b.r + 1e-6 || d < Math.abs(a.r - b.r) - 1e-6) return []
+  const l = (a.r * a.r - b.r * b.r + d * d) / (2 * d)
+  const h = Math.sqrt(Math.max(0, a.r * a.r - l * l))
+  const ux = (b.c[0] - a.c[0]) / d, uy = (b.c[1] - a.c[1]) / d
+  const mx = a.c[0] + l * ux, my = a.c[1] + l * uy
+  return [[mx - h * uy, my + h * ux], [mx + h * uy, my - h * ux]]
+}
+
+function pick(points, choice) {
+  if (!points.length) return null
+  const sorted = (key, dir) => [...points].sort((a, b) => dir * (a[key] - b[key]))[0]
+  if (choice === "left") return sorted(0, 1)
+  if (choice === "right") return sorted(0, -1)
+  if (choice === "upper" || choice === "top") return sorted(1, 1)
+  if (choice === "lower" || choice === "bottom") return sorted(1, -1)
+  const index = num(choice, 0)
+  return points[clamp(Math.round(index), 0, points.length - 1)]
+}
+
+/** Clip an infinite line through p,q to a rectangle. */
+function clipInfinite(p, q, box) {
+  const hits = []
+  const edges = [
+    [[box.x0, box.y0], [box.x1, box.y0]], [[box.x1, box.y0], [box.x1, box.y1]],
+    [[box.x1, box.y1], [box.x0, box.y1]], [[box.x0, box.y1], [box.x0, box.y0]],
+  ]
+  for (const edge of edges) {
+    for (const h of lineLine([p, q], edge)) {
+      if (h[0] >= box.x0 - 1e-6 && h[0] <= box.x1 + 1e-6 && h[1] >= box.y0 - 1e-6 && h[1] <= box.y1 + 1e-6) hits.push(h)
+    }
+  }
+  if (hits.length < 2) return [p, q]
+  hits.sort((a, b) => dist(a, hits[0]) - dist(b, hits[0]))
+  return [hits[0], hits[hits.length - 1]]
+}
+
+// Catmull-Rom spline through points → cubic Bézier path.
+function smoothPath(points) {
+  if (points.length < 3) return `M ${points.map((p) => `${fmt(p[0])} ${fmt(p[1])}`).join(" L ")}`
+  let d = `M ${fmt(points[0][0])} ${fmt(points[0][1])}`
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i - 1] || points[i], p1 = points[i], p2 = points[i + 1], p3 = points[i + 2] || p2
+    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6]
+    const c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6]
+    d += ` C ${fmt(c1[0])} ${fmt(c1[1])} ${fmt(c2[0])} ${fmt(c2[1])} ${fmt(p2[0])} ${fmt(p2[1])}`
+  }
+  return d
+}
+
+// ---------------------------------------------------------------- renderer
+
+/**
+ * @param {object} scene  the model's JSON scene
+ * @param {{palette?: "css"|"print"}} options
+ * @returns {{svg: string, warnings: string[], width: number, height: number}}
+ */
+export function renderScene(scene, { palette = "css" } = {}) {
+  const warnings = []
+  const warn = (message) => { if (warnings.length < 30 && !warnings.includes(message)) warnings.push(message) }
+  if (!scene || typeof scene !== "object" || !Array.isArray(scene.elements)) {
+    throw new Error("The reconstruction has no elements.")
+  }
+  const W = clamp(num(scene.width, 1000), 50, 4000)
+  const H = clamp(num(scene.height, 700), 50, 4000)
+  const canvas = { x0: 0, y0: 0, x1: W, y1: H }
+  const uid = `d${Math.random().toString(36).slice(2, 8)}`
+  const elements = scene.elements.slice(0, MAX_ELEMENTS)
+  if (scene.elements.length > MAX_ELEMENTS) warn(`Only the first ${MAX_ELEMENTS} elements were drawn.`)
+  const byId = new Map()
+  elements.forEach((el) => { if (el && typeof el.id === "string") byId.set(el.id, el) })
+  const constructions = new Map()
+  ;(Array.isArray(scene.constructions) ? scene.constructions : []).forEach((c) => {
+    if (c && typeof c.name === "string") constructions.set(c.name, c)
+  })
+  const fixed = scene.points && typeof scene.points === "object" ? scene.points : {}
+
+  // --- colour / style
+  const colour = (value, fallbackToken) => {
+    if (value === "none") return "none"
+    if (typeof value === "string" && HEX.test(value)) return value
+    const token = TOKENS.includes(value) ? value : fallbackToken
+    if (token === "none") return "none"
+    return palette === "print" ? PRINT[token] : `var(--diagram-${token}, ${CSS_FALLBACK[token]})`
+  }
+
+  // --- bounds (so nothing is clipped)
+  const bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }
+  const grow = (p, pad = 0) => {
+    if (!p || !finite(p[0]) || !finite(p[1])) return
+    bounds.x0 = Math.min(bounds.x0, p[0] - pad); bounds.y0 = Math.min(bounds.y0, p[1] - pad)
+    bounds.x1 = Math.max(bounds.x1, p[0] + pad); bounds.y1 = Math.max(bounds.y1, p[1] + pad)
+  }
+
+  // --- point resolution (lazy, any order, cycle-safe)
+  const resolved = new Map()
+  const resolving = new Set()
+  const axesCache = new Map()
+
+  function axesOf(id) {
+    if (axesCache.has(id)) return axesCache.get(id)
+    const el = byId.get(id)
+    if (!el || el.type !== "axes") return null
+    const origin = point(el.origin)
+    if (!origin) return null
+    const a = {
+      origin,
+      ux: clamp(num(el.unit_x, 40), 0.5, 2000), uy: clamp(num(el.unit_y, num(el.unit_x, 40)), 0.5, 2000),
+      xmin: num(el.x_min, -5), xmax: num(el.x_max, 5), ymin: num(el.y_min, -5), ymax: num(el.y_max, 5),
+    }
+    if (a.xmin >= a.xmax) [a.xmin, a.xmax] = [-5, 5]
+    if (a.ymin >= a.ymax) [a.ymin, a.ymax] = [-5, 5]
+    a.map = (x, y) => [a.origin[0] + x * a.ux, a.origin[1] - y * a.uy]
+    axesCache.set(id, a)
+    return a
+  }
+
+  function point(ref) {
+    if (Array.isArray(ref)) {
+      const x = num(ref[0]), y = num(ref[1])
+      return x === null || y === null ? null : [x, y]
+    }
+    if (ref && typeof ref === "object" && typeof ref.axes === "string") {
+      const a = axesOf(ref.axes)
+      const at = Array.isArray(ref.at) ? ref.at : [ref.x, ref.y]
+      if (!a || num(at[0]) === null || num(at[1]) === null) { warn(`Bad graph point on axes "${ref.axes}".`); return null }
+      return a.map(num(at[0]), num(at[1]))
+    }
+    if (typeof ref !== "string") return null
+    if (resolved.has(ref)) return resolved.get(ref)
+    if (resolving.has(ref)) { warn(`Point "${ref}" depends on itself.`); return null }
+    resolving.add(ref)
+    let p = null
+    if (fixed[ref] !== undefined) p = point(fixed[ref])
+    else if (constructions.has(ref)) p = construct(constructions.get(ref))
+    else warn(`Unknown point "${ref}".`)
+    resolving.delete(ref)
+    resolved.set(ref, p)
+    return p
+  }
+
+  function geometry(id) {
+    const el = byId.get(id)
+    if (!el) { warn(`Unknown element "${id}".`); return null }
+    if (el.type === "line") {
+      const p = point(el.from), q = point(el.to)
+      return p && q && dist(p, q) > 1e-9 ? { kind: "line", p, q } : null
+    }
+    if (el.type === "circle") {
+      const c = point(el.center)
+      const r = el.through !== undefined ? (point(el.through) && c ? dist(c, point(el.through)) : null) : num(el.r)
+      return c && r > 0 ? { kind: "circle", c, r } : null
+    }
+    warn(`"${id}" can't be used in a construction (only lines and circles).`)
+    return null
+  }
+
+  function construct(c) {
+    const type = c.type
+    if (type === "midpoint") {
+      const [a, b] = (c.of || []).map(point)
+      return a && b ? [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] : null
+    }
+    if (type === "on_circle") {
+      const g = geometry(c.circle)
+      return g?.kind === "circle" ? polar(g.c, g.r, num(c.angle, 0)) : null
+    }
+    if (type === "foot") {
+      const p = point(c.from), g = geometry(c.line)
+      if (!p || g?.kind !== "line") return null
+      const [a, b] = [g.p, g.q], dx = b[0] - a[0], dy = b[1] - a[1]
+      const t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)
+      return [a[0] + t * dx, a[1] + t * dy]
+    }
+    if (type === "tangent_point") {
+      const p = point(c.from), g = geometry(c.circle)
+      if (!p || g?.kind !== "circle") return null
+      const d = dist(p, g.c)
+      if (d <= g.r) { warn(`"${c.name}": the point is inside the circle, so there is no tangent.`); return null }
+      const base = Math.atan2(p[1] - g.c[1], p[0] - g.c[0]), alpha = Math.acos(g.r / d)
+      const options = [base - alpha, base + alpha].map((t) => [g.c[0] + g.r * Math.cos(t), g.c[1] + g.r * Math.sin(t)])
+      return pick(options, c.pick)
+    }
+    if (type === "intersection") {
+      const [a, b] = (c.of || []).map(geometry)
+      if (!a || !b) return null
+      let hits = []
+      if (a.kind === "line" && b.kind === "line") hits = lineLine([a.p, a.q], [b.p, b.q])
+      else if (a.kind === "line") hits = lineCircle([a.p, a.q], b)
+      else if (b.kind === "line") hits = lineCircle([b.p, b.q], a)
+      else hits = circleCircle(a, b)
+      if (!hits.length) warn(`"${c.name}": these shapes don't intersect.`)
+      return pick(hits, c.pick)
+    }
+    warn(`Unknown construction type "${type}".`)
+    return null
+  }
+
+  // --- drawing helpers
+  const out = []
+  const defs = []
+
+  function strokeAttrs(el, defaults = {}) {
+    const stroke = colour(el.stroke ?? defaults.stroke ?? "line", "line")
+    const fill = colour(el.fill ?? defaults.fill ?? "none", "none")
+    const width = clamp(num(el.width, defaults.width ?? 2), 0.25, 12)
+    const opacity = clamp(num(el.opacity, 1), 0.05, 1)
+    let attrs = `stroke="${stroke}" fill="${fill}" stroke-width="${fmt(width)}" stroke-linecap="round" stroke-linejoin="round"`
+    if (el.dash === "dashed") attrs += ` stroke-dasharray="${fmt(width * 4)} ${fmt(width * 3)}"`
+    else if (el.dash === "dotted") attrs += ` stroke-dasharray="0.1 ${fmt(width * 2.6)}"`
+    if (opacity < 1) attrs += ` opacity="${fmt(opacity)}"`
+    if (fill !== "none" && num(el.fill_opacity) !== null) attrs += ` fill-opacity="${fmt(clamp(num(el.fill_opacity), 0, 1))}"`
+    return { attrs, stroke, width }
+  }
+
+  function arrowHead(tip, from, stroke, width) {
+    const len = 7 + width * 2.2, half = 3.2 + width * 1.1
+    const d = dist(tip, from)
+    if (d < 1e-6) return ""
+    const ux = (tip[0] - from[0]) / d, uy = (tip[1] - from[1]) / d
+    const base = [tip[0] - ux * len, tip[1] - uy * len]
+    const left = [base[0] - uy * half, base[1] + ux * half], right = [base[0] + uy * half, base[1] - ux * half]
+    grow(tip, 2)
+    return `<path d="M ${fmt(tip[0])} ${fmt(tip[1])} L ${fmt(left[0])} ${fmt(left[1])} L ${fmt(right[0])} ${fmt(right[1])} Z" fill="${stroke === "none" ? colour("line", "line") : stroke}" stroke="none"/>`
+  }
+
+  function arrows(el, start, startDir, end, endDir, stroke, width) {
+    const mode = el.arrow
+    let s = ""
+    if (mode === "end" || mode === "both") s += arrowHead(end, endDir, stroke, width)
+    if (mode === "start" || mode === "both") s += arrowHead(start, startDir, stroke, width)
+    return s
+  }
+
+  function textNode(at, el) {
+    if (!at) return ""
+    const content = String(el.text ?? el.label ?? "").slice(0, 200)
+    if (!content.trim()) return ""
+    const size = clamp(num(el.size, 16), 6, 72)
+    const anchor = ["start", "middle", "end"].includes(el.anchor) ? el.anchor : "middle"
+    const x = at[0] + num(el.dx, 0), y = at[1] + num(el.dy, 0)
+    const fill = colour(el.color ?? el.fill ?? "text", "text")
+    const italic = el.italic ?? /^[A-Za-zα-ωΑ-Ω]('|′)?$/.test(content.trim())
+    const width = content.length * size * 0.56
+    const left = anchor === "start" ? x : anchor === "end" ? x - width : x - width / 2
+    grow([left, y - size * 0.8]); grow([left + width, y + size * 0.35])
+    return `<text x="${fmt(x)}" y="${fmt(y)}" font-size="${fmt(size)}" text-anchor="${anchor}" dominant-baseline="middle" font-family="'Times New Roman', 'STIX Two Text', serif"${italic ? ' font-style="italic"' : ""} fill="${fill}" stroke="${colour("bg", "bg")}" stroke-width="${fmt(size * 0.22)}" paint-order="stroke" stroke-linejoin="round">${escapeXml(content)}</text>`
+  }
+
+  /** Closed-shape outline (for regions): returns an SVG element string without style, or null. */
+  function shapeOutline(id) {
+    const el = byId.get(id)
+    if (!el) { warn(`Unknown shape "${id}" in a shaded region.`); return null }
+    if (el.type === "circle") {
+      const g = geometry(id)
+      return g ? `<circle cx="${fmt(g.c[0])}" cy="${fmt(g.c[1])}" r="${fmt(g.r)}"/>` : null
+    }
+    if (el.type === "ellipse") {
+      const c = point(el.center)
+      return c ? `<ellipse cx="${fmt(c[0])}" cy="${fmt(c[1])}" rx="${fmt(clamp(num(el.rx, 10), 0.1, LIMIT))}" ry="${fmt(clamp(num(el.ry, 10), 0.1, LIMIT))}" transform="rotate(${fmt(-num(el.rotate, 0))} ${fmt(c[0])} ${fmt(c[1])})"/>` : null
+    }
+    if (el.type === "rect") {
+      return `<rect x="${fmt(num(el.x, 0))}" y="${fmt(num(el.y, 0))}" width="${fmt(Math.abs(num(el.w, 0)))}" height="${fmt(Math.abs(num(el.h, 0)))}"/>`
+    }
+    if (el.type === "polygon" || (el.type === "polyline" && el.closed)) {
+      const pts = (el.points || []).map(point).filter(Boolean)
+      return pts.length >= 3 ? `<polygon points="${pts.map((p) => `${fmt(p[0])},${fmt(p[1])}`).join(" ")}"/>` : null
+    }
+    if (el.type === "path" && typeof el.d === "string" && PATH_DATA.test(el.d)) return `<path d="${el.d}"/>`
+    warn(`"${id}" is not a closed shape, so it can't bound a shaded region.`)
+    return null
+  }
+
+  function drawAxes(el) {
+    const a = axesOf(el.id) || (() => {
+      const tmpId = `__axes${out.length}`
+      byId.set(tmpId, { ...el, id: tmpId })
+      return axesOf(tmpId)
+    })()
+    if (!a) { warn("Axes without a valid origin were skipped."); return }
+    const { attrs, stroke, width } = strokeAttrs(el, { width: 1.6 })
+    const x0 = a.map(a.xmin, 0), x1 = a.map(a.xmax, 0), y0 = a.map(0, a.ymin), y1 = a.map(0, a.ymax)
+    let s = ""
+    if (el.grid) {
+      const grid = colour("muted", "muted")
+      for (let x = Math.ceil(a.xmin); x <= a.xmax && x - a.xmin < 200; x++) {
+        const p = a.map(x, a.ymin), q = a.map(x, a.ymax)
+        s += `<line x1="${fmt(p[0])}" y1="${fmt(p[1])}" x2="${fmt(q[0])}" y2="${fmt(q[1])}" stroke="${grid}" stroke-width="0.6" opacity="0.35"/>`
+      }
+      for (let y = Math.ceil(a.ymin); y <= a.ymax && y - a.ymin < 200; y++) {
+        const p = a.map(a.xmin, y), q = a.map(a.xmax, y)
+        s += `<line x1="${fmt(p[0])}" y1="${fmt(p[1])}" x2="${fmt(q[0])}" y2="${fmt(q[1])}" stroke="${grid}" stroke-width="0.6" opacity="0.35"/>`
+      }
+    }
+    s += `<line x1="${fmt(x0[0])}" y1="${fmt(x0[1])}" x2="${fmt(x1[0])}" y2="${fmt(x1[1])}" ${attrs}/>`
+    s += `<line x1="${fmt(y0[0])}" y1="${fmt(y0[1])}" x2="${fmt(y1[0])}" y2="${fmt(y1[1])}" ${attrs}/>`
+    s += arrowHead(x1, x0, stroke, width) + arrowHead(y1, y0, stroke, width)
+    grow(x0); grow(x1); grow(y0); grow(y1)
+    if (el.ticks !== false) {
+      const step = (lo, hi) => Math.max(1, Math.ceil((hi - lo) / 20))
+      const sx = step(a.xmin, a.xmax), sy = step(a.ymin, a.ymax)
+      for (let x = Math.ceil(a.xmin / sx) * sx; x < a.xmax; x += sx) {
+        if (x === 0) continue
+        const p = a.map(x, 0)
+        s += `<line x1="${fmt(p[0])}" y1="${fmt(p[1] - 4)}" x2="${fmt(p[0])}" y2="${fmt(p[1] + 4)}" stroke="${stroke}" stroke-width="1.2"/>`
+        if (el.tick_labels !== false) s += textNode([p[0], p[1] + 16], { text: String(x), size: 12, italic: false })
+      }
+      for (let y = Math.ceil(a.ymin / sy) * sy; y < a.ymax; y += sy) {
+        if (y === 0) continue
+        const p = a.map(0, y)
+        s += `<line x1="${fmt(p[0] - 4)}" y1="${fmt(p[1])}" x2="${fmt(p[0] + 4)}" y2="${fmt(p[1])}" stroke="${stroke}" stroke-width="1.2"/>`
+        if (el.tick_labels !== false) s += textNode([p[0] - 10, p[1]], { text: String(y), size: 12, anchor: "end", italic: false })
+      }
+    }
+    if (el.x_label) s += textNode([x1[0] + 6, x1[1] + 14], { text: el.x_label, size: 16, anchor: "start" })
+    if (el.y_label) s += textNode([y1[0] + 10, y1[1] + 2], { text: el.y_label, size: 16, anchor: "start" })
+    out.push(`<g>${s}</g>`)
+  }
+
+  function drawFunction(el) {
+    const a = axesOf(el.axes)
+    if (!a) { warn(`Function "${el.expr}" needs an "axes" id.`); return }
+    let f
+    try { f = compileExpression(el.expr) } catch { warn(`Couldn't read the function "${String(el.expr).slice(0, 40)}".`); return }
+    const from = num(el.x_from, a.xmin), to = num(el.x_to, a.xmax)
+    const yLo = a.ymin - (a.ymax - a.ymin) * 0.05, yHi = a.ymax + (a.ymax - a.ymin) * 0.05
+    const segments = []
+    let current = []
+    const samples = 400
+    for (let k = 0; k <= samples; k++) {
+      const x = from + ((to - from) * k) / samples
+      const y = f(x)
+      if (!Number.isFinite(y) || y < yLo || y > yHi) { if (current.length > 1) segments.push(current); current = []; continue }
+      current.push(a.map(x, y))
+    }
+    if (current.length > 1) segments.push(current)
+    if (!segments.length) { warn(`"${el.expr}" has no visible part on these axes.`); return }
+    const { attrs, stroke, width } = strokeAttrs(el, { stroke: "accent", width: 2.2 })
+    const d = segments.map((seg) => `M ${seg.map((p) => `${fmt(p[0])} ${fmt(p[1])}`).join(" L ")}`).join(" ")
+    segments.flat().forEach((p) => grow(p))
+    const first = segments[0], last = segments[segments.length - 1]
+    out.push(`<path d="${d}" ${attrs}/>` + arrows(el, first[0], first[1], last[last.length - 1], last[last.length - 2], stroke, width))
+  }
+
+  // --- elements (array order = layer order; axes are resolved first so graph points work everywhere)
+  for (const el of elements) {
+    if (!el || typeof el !== "object") continue
+    try {
+      switch (el.type) {
+        case "axes": drawAxes(el); break
+        case "function": drawFunction(el); break
+        case "line": {
+          let p = point(el.from), q = point(el.to)
+          if (!p || !q) { warn("A line with a missing end point was skipped."); break }
+          if (el.extend) [p, q] = clipInfinite(p, q, canvas)
+          const { attrs, stroke, width } = strokeAttrs(el)
+          grow(p); grow(q)
+          out.push(`<line x1="${fmt(p[0])}" y1="${fmt(p[1])}" x2="${fmt(q[0])}" y2="${fmt(q[1])}" ${attrs}/>` + arrows(el, p, q, q, p, stroke, width))
+          if (el.label) out.push(textNode([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], { ...el, text: el.label, dy: num(el.dy, -12) }))
+          break
+        }
+        case "polyline":
+        case "polygon": {
+          const pts = (el.points || []).map(point).filter(Boolean)
+          if (pts.length < 2) { warn(`A ${el.type} with fewer than 2 valid points was skipped.`); break }
+          const closed = el.type === "polygon" || el.closed
+          const { attrs, stroke, width } = strokeAttrs(el)
+          pts.forEach((p) => grow(p))
+          const list = pts.map((p) => `${fmt(p[0])},${fmt(p[1])}`).join(" ")
+          out.push(`<${closed ? "polygon" : "polyline"} points="${list}" ${attrs}/>` +
+            (closed ? "" : arrows(el, pts[0], pts[1], pts[pts.length - 1], pts[pts.length - 2], stroke, width)))
+          break
+        }
+        case "circle": {
+          const g = geometry(el.id || (byId.set(`__c${out.length}`, el), `__c${out.length}`))
+          if (!g) { warn("A circle without a valid centre/radius was skipped."); break }
+          const { attrs } = strokeAttrs(el)
+          grow(g.c, g.r)
+          out.push(`<circle cx="${fmt(g.c[0])}" cy="${fmt(g.c[1])}" r="${fmt(g.r)}" ${attrs}/>`)
+          break
+        }
+        case "ellipse": {
+          const c = point(el.center)
+          if (!c) break
+          const rx = clamp(num(el.rx, 10), 0.1, LIMIT), ry = clamp(num(el.ry, 10), 0.1, LIMIT)
+          const { attrs } = strokeAttrs(el)
+          grow(c, Math.max(rx, ry))
+          out.push(`<ellipse cx="${fmt(c[0])}" cy="${fmt(c[1])}" rx="${fmt(rx)}" ry="${fmt(ry)}" transform="rotate(${fmt(-num(el.rotate, 0))} ${fmt(c[0])} ${fmt(c[1])})" ${attrs}/>`)
+          break
+        }
+        case "arc": {
+          let c = point(el.center), r = num(el.r)
+          if (el.circle) { const g = geometry(el.circle); if (g?.kind === "circle") { c = g.c; r = g.r } }
+          if (!c || !(r > 0)) { warn("An arc without a valid centre/radius was skipped."); break }
+          const start = num(el.start, 0), end = num(el.end, 90)
+          const sweep = (((end - start) % 360) + 360) % 360 || 360
+          const p = polar(c, r, start), q = polar(c, r, start + sweep - (sweep === 360 ? 0.01 : 0))
+          const { attrs, stroke, width } = strokeAttrs(el)
+          for (let t = 0; t <= sweep; t += 15) grow(polar(c, r, start + t))
+          grow(q)
+          const nearEnd = polar(c, r, start + sweep - 4), nearStart = polar(c, r, start + 4)
+          out.push(`<path d="M ${fmt(p[0])} ${fmt(p[1])} A ${fmt(r)} ${fmt(r)} 0 ${sweep > 180 ? 1 : 0} 0 ${fmt(q[0])} ${fmt(q[1])}" ${attrs}/>` +
+            arrows(el, p, nearStart, q, nearEnd, stroke, width))
+          break
+        }
+        case "rect": {
+          const x = num(el.x), y = num(el.y), w = num(el.w), h = num(el.h)
+          if ([x, y, w, h].some((v) => v === null)) break
+          const { attrs } = strokeAttrs(el)
+          grow([x, y]); grow([x + w, y + h])
+          out.push(`<rect x="${fmt(Math.min(x, x + w))}" y="${fmt(Math.min(y, y + h))}" width="${fmt(Math.abs(w))}" height="${fmt(Math.abs(h))}" rx="${fmt(clamp(num(el.rx, 0), 0, 500))}" ${attrs}/>`)
+          break
+        }
+        case "curve": {
+          const pts = (el.points || []).map(point).filter(Boolean)
+          if (pts.length < 2) break
+          const { attrs, stroke, width } = strokeAttrs(el)
+          pts.forEach((p) => grow(p))
+          out.push(`<path d="${smoothPath(pts)}" ${attrs}/>` + arrows(el, pts[0], pts[1], pts[pts.length - 1], pts[pts.length - 2], stroke, width))
+          break
+        }
+        case "path": {
+          if (typeof el.d !== "string" || !PATH_DATA.test(el.d)) { warn("A path with invalid data was skipped."); break }
+          const nums = (el.d.match(/-?\d*\.?\d+(?:e[+-]?\d+)?/gi) || []).map(Number)
+          if (nums.some((n) => !finite(n))) { warn("A path with out-of-range numbers was skipped."); break }
+          for (let k = 0; k + 1 < nums.length; k += 2) grow([nums[k], nums[k + 1]]) // approximate bounds
+          out.push(`<path d="${el.d}" ${strokeAttrs(el).attrs}/>`)
+          break
+        }
+        case "angle": {
+          const b = point(el.vertex), a = point(el.from), c = point(el.to)
+          if (!a || !b || !c) { warn("An angle mark with missing points was skipped."); break }
+          const r = clamp(num(el.r, 18), 4, 200)
+          let a1 = angleOf(b, a), a2 = angleOf(b, c)
+          let sweep = (((a2 - a1) % 360) + 360) % 360
+          if (sweep > 180) { [a1, a2] = [a2, a1]; sweep = 360 - sweep }
+          const { attrs } = strokeAttrs(el, { width: 1.4 })
+          if (el.right) {
+            const u = polar(b, r * 0.75, a1), v = polar(b, r * 0.75, a2), w = [u[0] + v[0] - b[0], u[1] + v[1] - b[1]]
+            out.push(`<polyline points="${fmt(u[0])},${fmt(u[1])} ${fmt(w[0])},${fmt(w[1])} ${fmt(v[0])},${fmt(v[1])}" ${attrs}/>`)
+          } else {
+            const p = polar(b, r, a1), q = polar(b, r, a2)
+            out.push(`<path d="M ${fmt(p[0])} ${fmt(p[1])} A ${fmt(r)} ${fmt(r)} 0 0 0 ${fmt(q[0])} ${fmt(q[1])}" ${attrs}/>`)
+          }
+          grow(b, r)
+          if (el.label) out.push(textNode(polar(b, r + 13, a1 + sweep / 2), { text: el.label, size: num(el.size, 15) }))
+          break
+        }
+        case "text": {
+          const at = point(el.at)
+          if (!at) { warn(`The label "${String(el.text).slice(0, 20)}" has no position.`); break }
+          out.push(textNode(at, el))
+          break
+        }
+        case "region": {
+          const inside = (Array.isArray(el.inside) ? el.inside : []).map(shapeOutline).filter(Boolean)
+          const outside = (Array.isArray(el.outside) ? el.outside : []).map(shapeOutline).filter(Boolean)
+          if (!inside.length) { warn("A shaded region without valid shapes was skipped."); break }
+          const fill = colour(el.fill ?? "accent", "accent")
+          const opacity = clamp(num(el.opacity, 0.3), 0.05, 1)
+          // Intersection of all "inside" shapes = first shape, clipped by each of the others.
+          let body = inside[0].replace("/>", ` fill="${fill}" stroke="none"/>`)
+          inside.slice(1).forEach((shape, k) => {
+            const id = `${uid}-clip-${out.length}-${k}`
+            defs.push(`<clipPath id="${id}">${shape}</clipPath>`)
+            body = `<g clip-path="url(#${id})">${body}</g>`
+          })
+          if (outside.length) {
+            const id = `${uid}-mask-${out.length}`
+            defs.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="-${LIMIT}" y="-${LIMIT}" width="${2 * LIMIT}" height="${2 * LIMIT}"><rect x="-${LIMIT}" y="-${LIMIT}" width="${2 * LIMIT}" height="${2 * LIMIT}" fill="#fff"/>${outside.map((s) => s.replace("/>", ' fill="#000"/>')).join("")}</mask>`)
+            body = `<g mask="url(#${id})">${body}</g>`
+          }
+          out.push(`<g opacity="${fmt(opacity)}">${body}</g>`)
+          break
+        }
+        default:
+          warn(`Unsupported element type "${String(el.type).slice(0, 20)}" was skipped.`)
+      }
+    } catch {
+      warn(`An element of type "${String(el.type).slice(0, 20)}" could not be drawn.`)
+    }
+  }
+
+  if (!out.length) throw new Error("Nothing in the reconstruction could be drawn.")
+  // Named points that were never drawn still count for bounds only if referenced; labels handle the rest.
+  if (!Number.isFinite(bounds.x0)) Object.assign(bounds, canvas)
+  const pad = Math.max(8, Math.max(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0) * 0.04)
+  const vb = [bounds.x0 - pad, bounds.y0 - pad, bounds.x1 - bounds.x0 + 2 * pad, bounds.y1 - bounds.y0 + 2 * pad]
+  const label = escapeXml(String(scene.description || "Diagram").slice(0, 300))
+  const background = palette === "print" ? `<rect x="${fmt(vb[0])}" y="${fmt(vb[1])}" width="${fmt(vb[2])}" height="${fmt(vb[3])}" fill="#ffffff"/>` : ""
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb.map(fmt).join(" ")}" width="${fmt(vb[2])}" height="${fmt(vb[3])}" role="img" aria-label="${label}" class="axion-svg-diagram">` +
+    `<title>${label}</title>` +
+    (defs.length ? `<defs>${defs.join("")}</defs>` : "") +
+    background + out.join("") +
+    `</svg>`
+  return { svg, warnings, width: vb[2], height: vb[3] }
+}
+
+/** Rasterise a scene (print palette, white background) to a PNG data URL for the model to compare. */
+export function rasteriseScene(scene, maxSide = 1024) {
+  const { svg, width, height } = renderScene(scene, { palette: "print" })
+  return new Promise((resolve, reject) => {
+    const image = new Image()
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }))
+    image.onload = () => {
+      const scale = Math.min(maxSide / width, maxSide / height, 4)
+      const canvas = document.createElement("canvas")
+      canvas.width = Math.max(1, Math.round(width * scale))
+      canvas.height = Math.max(1, Math.round(height * scale))
+      const ctx = canvas.getContext("2d")
+      ctx.fillStyle = "#ffffff"
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+      URL.revokeObjectURL(url)
+      resolve(canvas.toDataURL("image/png"))
+    }
+    image.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new Error("The render could not be rasterised."))
+    }
+    image.src = url
+  })
+}

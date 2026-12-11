@@ -17,6 +17,7 @@ import { subjectIsMathematics } from "@/lib/subjectMath"
 
 import { Button } from "@/components/ui/button"
 import { PreviewPanel } from "@/components/questionEditor/previewPanel"
+import { SvgVisualEditor } from "@/components/diagram/SvgVisualEditor"
 import { LatexSegmentPreview } from "@/components/questionEditor/LatexSegmentPreview"
 import {
   Card,
@@ -111,6 +112,21 @@ const emptyTikzVisual = (index = 0) => ({
   svg: "",
   alt_description: "",
 })
+
+// Image → SVG visual: `scene` (the model's structured diagram) + `svg` (rendered in the browser,
+// sanitised by the server before it is stored). No TikZ code.
+const emptySvgVisual = (index = 0) => ({
+  id: createId(),
+  kind: "svg",
+  name: `Visual ${index + 1}`,
+  code: "",
+  svg: "",
+  scene: null,
+  alt_description: "",
+})
+
+const isSvgVisual = (visual) => visual?.kind === "svg"
+const visualHasContent = (visual) => Boolean(String(visual?.code || "").trim() || (isSvgVisual(visual) && visual?.svg))
 
 const emptyMcqOption = (index = 0) => ({
   id: createId(),
@@ -687,19 +703,30 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
 
   return (
     <div className="grid gap-3">
-      <Button
-        className="w-fit rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-[#dac1b7] hover:bg-[#211913]"
-        type="button"
-        variant="outline"
-        onClick={() => onChange([...normalized, emptyTikzVisual(normalized.length)])}
-      >
-        <Plus className="size-4" />
-        Add TikZ Visual
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          className="w-fit rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-[#dac1b7] hover:bg-[#211913]"
+          type="button"
+          variant="outline"
+          onClick={() => onChange([...normalized, emptyTikzVisual(normalized.length)])}
+        >
+          <Plus className="size-4" />
+          Add TikZ Visual
+        </Button>
+        <Button
+          className="w-fit rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-[#dac1b7] hover:bg-[#211913]"
+          type="button"
+          variant="outline"
+          onClick={() => onChange([...normalized, emptySvgVisual(normalized.length)])}
+        >
+          <Plus className="size-4" />
+          Add SVG Visual (from image)
+        </Button>
+      </div>
 
       {normalized.length === 0 && (
         <p className="rounded-2xl border border-[#3b2a22]/55 bg-[#181410] px-4 py-3 text-sm text-[#a28c83]">
-          No TikZ visuals added.
+          No visuals added.
         </p>
       )}
 
@@ -714,17 +741,27 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
               {visual.name || `Visual ${index + 1}`}
             </span>
             <span className="flex items-center gap-2 text-xs text-[#a28c83]">
-              {visual.code?.trim() ? "code added" : "empty"}
+              {isSvgVisual(visual)
+                ? (visual.svg ? "SVG · ready" : "SVG · not generated")
+                : (visual.code?.trim() ? "TikZ · code added" : "TikZ · empty")}
               <ChevronDown className="size-4 transition-transform group-open:rotate-180" />
             </span>
           </summary>
           <div className="grid gap-3 border-t border-[#3b2a22]/55 p-4">
-            <DiagramAssistant
-              visual={visual}
-              subjectId={subjectId}
-              questionId={questionId}
-              onApply={(patch) => updateVisual(index, patch)}
-            />
+            {isSvgVisual(visual) ? (
+              <SvgVisualEditor
+                visual={visual}
+                subjectId={subjectId}
+                onApply={(patch) => updateVisual(index, patch)}
+              />
+            ) : (
+              <DiagramAssistant
+                visual={visual}
+                subjectId={subjectId}
+                questionId={questionId}
+                onApply={(patch) => updateVisual(index, patch)}
+              />
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 className="h-9 min-w-[180px] flex-1 rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-sm text-[#e5e2e1]"
@@ -737,7 +774,12 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
                 size="sm"
                 type="button"
                 variant="outline"
-                onClick={() => updateVisual(index, { code: "", svg: "", alt_description: "", ai_spec: null })}
+                onClick={() => updateVisual(
+                  index,
+                  isSvgVisual(visual)
+                    ? { svg: "", scene: null, alt_description: "" }
+                    : { code: "", svg: "", alt_description: "", ai_spec: null }
+                )}
               >
                 Clear editor
               </Button>
@@ -751,13 +793,14 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
                 <Trash2 className="size-4" />
               </Button>
             </div>
-            {visual.svg ? (
+            {visual.svg && !isSvgVisual(visual) ? (
               <div
                 className="flex justify-center rounded-2xl border border-[#3b2a22]/55 bg-[#16130f] p-3 [&_svg]:h-auto [&_svg]:max-h-[260px] [&_svg]:max-w-full"
                 aria-label="Rendered diagram"
                 dangerouslySetInnerHTML={{ __html: visual.svg }}
               />
             ) : null}
+            {!isSvgVisual(visual) && (
             <details className="group/code" open={Boolean(visual.code?.trim()) && !visual.ai_spec}>
               <summary className="cursor-pointer list-none text-[12px] text-[#8c8178] hover:text-[#dba476] [&::-webkit-details-marker]:hidden">
                 <ChevronDown className="mr-1 inline size-3.5 transition-transform group-open/code:rotate-180" />
@@ -771,9 +814,10 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
                 onChange={(event) => updateVisual(index, { code: event.target.value, svg: "" })}
               />
             </details>
+            )}
             <div className="grid gap-2">
               <label className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">
-                Alt description {visual.code?.trim() ? <span className="text-[#d58a64]">*</span> : null}
+                Alt description {visualHasContent(visual) ? <span className="text-[#d58a64]">*</span> : null}
               </label>
               <Textarea
                 className="min-h-[86px] rounded-2xl border-[#3b2a22]/55 bg-white/[0.035] p-4 text-sm leading-relaxed text-[#e5e2e1] focus-visible:ring-[#ffb595]/40"
@@ -781,9 +825,9 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
                 value={visual.alt_description || ""}
                 onChange={(event) => updateVisual(index, { alt_description: event.target.value })}
               />
-              {visual.code?.trim() && !visual.alt_description?.trim() ? (
+              {visualHasContent(visual) && !visual.alt_description?.trim() ? (
                 <p className="text-xs text-[#d58a64]">
-                  Required when TikZ code is added. This is sent to the marker as diagram context.
+                  Required for every diagram. This is sent to the marker as diagram context.
                 </p>
               ) : null}
             </div>
@@ -857,8 +901,12 @@ function selectedLayer3TagCount(selectedIds = [], tags = []) {
 
 function hasTikzVisualMissingAltDescription(visuals = []) {
   return (visuals || []).some((visual) => (
-    String(visual?.code || "").trim() && !String(visual?.alt_description || "").trim()
+    visualHasContent(visual) && !String(visual?.alt_description || "").trim()
   ))
+}
+
+function hasEmptySvgVisual(visuals = []) {
+  return (visuals || []).some((visual) => isSvgVisual(visual) && !visual?.svg)
 }
 
 function selectedTaxonomyCoversLayers(selectedIds = [], tags = [], requiredLayers = [1, 2]) {
@@ -1327,6 +1375,9 @@ export function QuestionEditor({
 
   useEffect(() => {
     if (!initialData) return
+    // A (re)loaded question must be reported again even if nothing changed, because the parent
+    // clears its draft whenever it reloads (otherwise e.g. Publish stays disabled until an edit).
+    lastDraftPayloadRef.current = ""
 
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setSubject(initialData.subject || "")
@@ -1566,8 +1617,11 @@ export function QuestionEditor({
     if (showTagging && !selectedTaxonomyCoversLayers(tagIds, tags, [1, 2])) {
       return "Select at least one Layer 1 topic and Layer 2 subtopic."
     }
+    if (hasEmptySvgVisual(tikzVisuals)) {
+      return "Generate every SVG visual from its image, or remove it."
+    }
     if (hasTikzVisualMissingAltDescription(tikzVisuals)) {
-      return "Add an alt description for every TikZ visual."
+      return "Add an alt description for every visual."
     }
 
     if (isMcq) {
@@ -1584,7 +1638,11 @@ export function QuestionEditor({
         hasTikzVisualMissingAltDescription(part.tikz_visuals || [])
       )
       if (partMissingDiagramDescription) {
-        return `Add an alt description for every TikZ visual in part (${partMissingDiagramDescription.label || "?"}).`
+        return `Add an alt description for every visual in part (${partMissingDiagramDescription.label || "?"}).`
+      }
+      const partWithEmptySvg = parts.find((part) => hasEmptySvgVisual(part.tikz_visuals || []))
+      if (partWithEmptySvg) {
+        return `Generate every SVG visual in part (${partWithEmptySvg.label || "?"}) from its image, or remove it.`
       }
       for (const part of parts) {
         if (part.use_tag_marking !== false) continue
@@ -1618,7 +1676,7 @@ export function QuestionEditor({
     lastDraftPayloadRef.current = nextPayloadKey
     onDraftChange(nextPayload)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subject, subjectId, marks, questionType, level, questionText, sampleSolution, answerType, answerModes, answerValue, tikzCode, diagramSvg, tikzVisuals, importSource, parts, attachments, tagIds, microSkillIds, voiceEnabled, voiceGuidance, solutions, tags, rootMarkingCriteria, useTagMarking, mcqOptions, correctOption, shuffleOptions, explanation])
+  }, [initialData, subject, subjectId, marks, questionType, level, questionText, sampleSolution, answerType, answerModes, answerValue, tikzCode, diagramSvg, tikzVisuals, importSource, parts, attachments, tagIds, microSkillIds, voiceEnabled, voiceGuidance, solutions, tags, rootMarkingCriteria, useTagMarking, mcqOptions, correctOption, shuffleOptions, explanation])
 
   return (
     <div className={cn("grid gap-8", !hidePreview && "lg:grid-cols-2")}>
@@ -1816,8 +1874,8 @@ export function QuestionEditor({
                 </Field>
 
                 <DropdownSection
-                  title="TikZ Visuals"
-                  summary={`${tikzVisuals.filter((item) => item.code).length} added`}
+                  title="Visuals (TikZ & SVG)"
+                  summary={`${tikzVisuals.filter(visualHasContent).length} added`}
                 >
                   <TikzVisualsEditor
                     visuals={tikzVisuals}
@@ -1985,8 +2043,8 @@ export function QuestionEditor({
                         </Field>
 
                         <DropdownSection
-                          title="TikZ Visuals"
-                          summary={`${part.tikz_visuals?.filter((item) => item.code)?.length || 0} added`}
+                          title="Visuals (TikZ & SVG)"
+                          summary={`${part.tikz_visuals?.filter(visualHasContent)?.length || 0} added`}
                         >
                           <TikzVisualsEditor
                             subjectId={subjectId ? Number(subjectId) : null}

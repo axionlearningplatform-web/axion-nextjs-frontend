@@ -37,6 +37,20 @@ export async function runDiagramInstruction({ subjectId, questionId = null, inst
     throw new DiagramAssistantError(job.detail || `The diagram assistant returned HTTP ${response.status}.`)
   }
 
+  job = await waitForDiagramJob(job, { onStatus, signal })
+  const result = job.result || {}
+  return {
+    code: result.code,
+    svg: result.svg,
+    context: result.context,
+    attempts: result.attempts,
+    reviewNotes: result.review_notes || [],
+    usage: result.usage,
+  }
+}
+
+/** Polls a server diagram job until it finishes; returns the finished job or throws DiagramAssistantError. */
+export async function waitForDiagramJob(job, { onStatus = () => {}, signal } = {}) {
   // The work runs as a background job on the server: poll until it finishes (no request timeout).
   const startedAt = Date.now()
   while (job.status === "running") {
@@ -59,15 +73,7 @@ export async function runDiagramInstruction({ subjectId, questionId = null, inst
   if (job.status === "failed") {
     throw new DiagramAssistantError(job.error || "The diagram assistant failed. Your previous diagram is unchanged.", job.error_code || "failed")
   }
-  const result = job.result || {}
-  return {
-    code: result.code,
-    svg: result.svg,
-    context: result.context,
-    attempts: result.attempts,
-    reviewNotes: result.review_notes || [],
-    usage: result.usage,
-  }
+  return job
 }
 
 function wait(ms, signal) {

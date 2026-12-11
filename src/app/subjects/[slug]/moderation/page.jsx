@@ -149,10 +149,14 @@ export default function SubjectModerationPage() {
   // Default to the first item in the queue without an extra render.
   const activeId = selectedId ?? queue[0]?.id ?? null
   const [editorData, setEditorData] = useState(null)
-  const [draft, setDraft] = useState(null)
+  // The editor's current payload, tagged with the question it belongs to (never applied to another).
+  const [draftState, setDraftState] = useState(null)
   const [status, setStatus] = useState("idle")
   const [saveError, setSaveError] = useState("")
   const [previewExpanded, setPreviewExpanded] = useState(false)
+
+  const draft = draftState && draftState.id === activeId ? draftState.payload : null
+  const setDraft = (payload) => setDraftState(payload ? { id: activeId, payload } : null)
 
   const activeIndex = useMemo(
     () => queue.findIndex((item) => item.id === activeId),
@@ -163,12 +167,12 @@ export default function SubjectModerationPage() {
   const loadDetail = useCallback(async (id) => {
     if (!id) {
       setEditorData(null)
-      setDraft(null)
+      setDraftState(null)
       return
     }
     const detail = await fetcher(`${QUESTIONS_API_URL}${id}/`)
     setEditorData(detail)
-    setDraft(null)
+    setDraftState(null)
   }, [])
 
   useEffect(() => {
@@ -177,7 +181,7 @@ export default function SubjectModerationPage() {
     fetcher(`${QUESTIONS_API_URL}${activeId}/`).then((detail) => {
       if (cancelled) return
       setEditorData(detail)
-      setDraft(null)
+      setDraftState(null)
     }).catch(() => {})
     return () => {
       cancelled = true
@@ -308,7 +312,7 @@ export default function SubjectModerationPage() {
       await mutateQuestions()
       setActiveId(null)
       setEditorData(null)
-      setDraft(null)
+      setDraftState(null)
     } finally {
       setStatus("idle")
     }
@@ -564,7 +568,9 @@ export default function SubjectModerationPage() {
                 </div>
               </div>
 
-              {editorData && (
+              {/* Only once the active question's own data has loaded: never edit/publish it with the
+                  previous question's content while switching. */}
+              {editorData && editorData.id === activeId && (
                 <QuestionEditor
                   key={activeId}
                   initialData={editorData}
