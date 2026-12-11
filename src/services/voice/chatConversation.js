@@ -66,7 +66,18 @@ const SOUND_WAIT_MAX_MS = 600
 const AFTER_SPEECH_SUPPRESS_MS = 150 // the tail of the tutor's voice in the room
 // realtime-mini: when a pause is worth a candidate (see streamTranscriber). Its replies take
 // ~0.7 s to start, so it can wait for a surer pause than the luna pipeline (~1.1 s) does.
-const REALTIME_DRAFT_POLICY = { nowCompletion: 0.7, soonCompletion: 0.3, soonSilenceMs: 350, lateSilenceMs: 900 }
+// Every candidate re-reads the whole prompt (~2,000+ input tokens) and starts making audio,
+// and one thrown away because they carried on is still paid for: so a pause that only might
+// be the end waits longer (the turn itself ends at 0.9 s / 1.6 s quiet for those), and words
+// that trail off ("...and", a comma) wait for the late pause, which still comes before the
+// turn ends for them (1.5 s+).
+const REALTIME_DRAFT_POLICY = {
+  nowCompletion: 0.7,
+  soonCompletion: 0.3,
+  soonSilenceMs: 600,
+  lateSilenceMs: 1400,
+  waitIfUnfinished: true,
+}
 // A final-turn reply that tells them what they missed is a wrap-up, not a confirmation.
 // (Not "the key idea is": a confirmation names the key idea too.)
 const WRAP_UP_WORDS = /\b(miss(ed|ing)|needed to|should have|forgot|not|recalculate|however|actually|instead|rather than)\b|[.,;]\s*but\b/i

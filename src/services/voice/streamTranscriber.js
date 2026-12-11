@@ -160,6 +160,7 @@ export class StreamTranscriber {
       soonCompletion: DRAFT_SOON_COMPLETION,
       soonSilenceMs: DRAFT_SOON_SILENCE_MS,
       lateSilenceMs: LATE_DRAFT_SILENCE_MS,
+      waitIfUnfinished: false,
       ...draftPolicy,
     }
     this.speech = speech
@@ -622,10 +623,13 @@ export class StreamTranscriber {
     if (!text || text === this.lastPauseText) return
     const completion = this.completion
     const policy = this.draftPolicy
+    // trailingOff: words that trail off ("...and", a comma) wait for the late pause (policy.waitIfUnfinished)
+    const trailingOff = policy.waitIfUnfinished && soundsUnfinished(text)
     const worthIt =
-      completion === null ||
-      completion >= policy.nowCompletion ||
-      (completion >= policy.soonCompletion && this.silenceMs >= policy.soonSilenceMs) ||
+      (!trailingOff &&
+        (completion === null ||
+          completion >= policy.nowCompletion ||
+          (completion >= policy.soonCompletion && this.silenceMs >= policy.soonSilenceMs))) ||
       this.silenceMs >= policy.lateSilenceMs
     if (!worthIt) return // checked again as the pause goes on
     this.lastPauseText = text

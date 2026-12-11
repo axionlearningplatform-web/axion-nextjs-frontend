@@ -112,17 +112,21 @@ export class ChatVoice {
 
   // The first response on a new session is ~0.1 s slower than the rest (measured); a
   // tiny text-only response right after connecting takes that hit long before the first
-  // reply (~$0.0001, no audio).
+  // reply (no audio). realtime-mini: it reads the session's own instructions (the rules and
+  // this question's reference), so that prefix is in the prompt cache while the student is
+  // still talking and every reply after it reads it at the cached rate. (Without this the
+  // first replies, often started a moment apart, each paid the full rate.)
   warmUp() {
+    const tutor = this.pipeline === "realtime-mini"
     this.send({
       type: "response.create",
       response: {
         conversation: "none",
         metadata: { tag: "warm-up" },
         output_modalities: ["text"],
-        max_output_tokens: 16,
+        max_output_tokens: tutor ? 1 : 16,
         input: [],
-        instructions: "Reply with the single word: ok",
+        ...(tutor ? {} : { instructions: "Reply with the single word: ok" }),
       },
     })
   }
