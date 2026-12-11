@@ -4,12 +4,18 @@
 // Upload a photo/scan/screenshot of a diagram → the browser cleans it up → DeepSeek (server-side)
 // describes it as a JSON scene → our deterministic renderer draws the SVG → optional visual check:
 // the render is rasterised and DeepSeek compares it with the original once and corrects the scene.
-// Stored with the question: `scene` (to keep editing) and `svg` (sanitised again by the server).
+// Stored with the question: `scene` (to keep editing), `original_scene` (the version generated from
+// the image, so it can be restored) and `svg` (sanitised again by the server).
 // The uploaded image itself is never stored.
+//
+// One undo/redo history covers everything that changes the scene: generation, the visual check,
+// manual edits in the diagram editor and accepted AI suggestions (see services/ai/svgScene/model.js).
 
 import { useEffect, useRef, useState } from "react"
-import { Code2, Copy, ImagePlus, Loader2, RefreshCw, ScanSearch, Undo2, Wand2, X } from "lucide-react"
+import { Code2, Copy, ImagePlus, Loader2, PenLine, Redo2, RefreshCw, RotateCcw, ScanSearch, Undo2, Wand2, X } from "lucide-react"
 
+import { DiagramEditor } from "@/components/diagram/DiagramEditor"
+import { canRedo, canUndo, commit, createHistory, currentScene, normalizeScene, redo, undo } from "@/services/ai/svgScene/model"
 import { requestScene } from "@/services/ai/svgScene/client"
 import { preprocessDiagramImage } from "@/services/ai/svgScene/preprocess"
 import { rasteriseScene, renderScene } from "@/services/ai/svgScene/renderer"
@@ -36,12 +42,15 @@ const quietButton = cn(buttonBase, "border-[#3b2a22]/55 text-[#c4b5a8] hover:tex
 const primaryButton = cn(buttonBase, "border-[#c8864a]/60 bg-[#c8864a]/15 font-semibold text-[#f0c99e] hover:bg-[#c8864a]/25")
 
 export function SvgVisualEditor({ visual, subjectId, onApply }) {
-  const scene = visual?.scene || null
+  const [history, setHistory] = useState(() => (visual?.scene ? createHistory(visual.scene, "Saved diagram") : null))
+  // The latest history for async jobs (a job may finish after the teacher made other changes).
+  const historyRef = useRef(history)
+  const [editing, setEditing] = useState(null) // {history} as it was when the editor opened (for Discard)
+  const scene = history ? currentScene(history) : null
   const svg = visual?.svg || ""
   const [source, setSource] = useState(null) // {dataUrl, width, height, original, steps, originalUrl, name}
   const [showOriginal, setShowOriginal] = useState(false)
   const [warnings, setWarnings] = useState([])
-  const [previous, setPrevious] = useState(null) // {scene, svg, warnings} before the last AI change
   const [autoRefine, setAutoRefine] = useState(true)
   const [instruction, setInstruction] = useState("")
   const [busy, setBusy] = useState(false)
@@ -67,20 +76,38 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
     }
   }, [])
 
-  // Renders the scene and stores it on the visual. Alt text starts from the model's description
-  // (teachers can edit it; it is what marking and the voice tutor read).
-  function show(nextScene) {
-    const rendered = renderScene(nextScene)
-    if (!mounted.current) return rendered
-    const description = String(nextScene?.description || "").trim()
-    const { onApply: apply, visual: current } = latest.current
-    apply({
-      scene: nextScene,
-      svg: rendered.svg,
-      ...(!String(current?.alt_description || "").trim() && description ? { alt_description: description.slice(0, 1000) } : {}),
-    })
+  // Moves to a history state and stores its scene + rendered SVG on the visual (live, so the
+  // question preview and the saved question always match the editor).
+  function changeHistory(next, { original = null } = {}) {
+    if (!mounted.current) return
+    historyRef.current = next
+    setHistory(next)
+    const current = currentScene(next)
+    let rendered = { svg: "", warnings: [] }
+    try {
+      rendered = renderScene(current)
+    } catch (failure) {
+      rendered = { svg: "", warnings: [failure.message || "Nothing to draw."] }
+    }
     setWarnings(rendered.warnings)
-    return rendered
+    const { onApply: apply, visual: stored } = latest.current
+    const description = String(current?.description || "").trim()
+    apply({
+      scene: current,
+      svg: rendered.svg,
+      // Older visuals have no original yet: the scene they were saved with counts as the original.
+      ...(original ? { original_scene: original } : !stored?.original_scene && next.entries[0] ? { original_scene: next.entries[0].scene } : {}),
+      // Alt text starts from the model's description (teachers can edit it; marking and the voice tutor read it).
+      ...(!String(stored?.alt_description || "").trim() && description ? { alt_description: description.slice(0, 1000) } : {}),
+    })
+  }
+
+  // A new scene from the AI (generation or visual check): renders first, so a broken scene is never applied.
+  function pushGenerated(nextScene, label) {
+    renderScene(nextScene)
+    const h = historyRef.current
+    const next = h ? commit(h, nextScene, label, "generate") : createHistory(nextScene, label, "generate")
+    changeHistory(next, { original: currentScene(next) })
   }
 
   async function pickFile(file) {
@@ -107,7 +134,7 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
 
   async function runJob(mode) {
     if (busy || !subjectId) return
-    if (mode !== "edit" && !source) {
+    if (!source) {
       setError("Add the diagram image again to do this (images are not stored).")
       return
     }
@@ -115,7 +142,6 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
     abortRef.current = controller
     setBusy(true)
     setError("")
-    const before = scene ? { scene, svg, warnings } : null
     const size = source ? canvasSize(source) : { width: scene?.width || 1000, height: scene?.height || 700 }
     let total = usage
     let applied = false
@@ -127,15 +153,8 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
         })
         total = addUsage(total, result.usage)
         current = result.scene
-        show(current)
-        applied = true
-      } else if (mode === "edit") {
-        const result = await requestScene({
-          subjectId, mode: "edit", scene: current, instruction, ...size, onStatus: setStep, signal: controller.signal,
-        })
-        total = addUsage(total, result.usage)
-        current = result.scene
-        show(current)
+        pushGenerated(current, "Generated from image")
+        current = currentScene(historyRef.current)
         applied = true
       }
       // Visual check: one comparison of our render against the original (bounded, never a loop).
@@ -147,19 +166,16 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
         })
         total = addUsage(total, result.usage)
         try {
-          show(result.scene)
+          pushGenerated(result.scene, "Visual check")
         } catch {
           setError("The visual check returned a scene that couldn't be drawn, so the earlier version is kept.")
         }
       }
-      setPrevious(before)
-      if (mode === "edit") setInstruction("")
     } catch (failure) {
       if (!mounted.current) return
       const message = failure.code === "cancelled" ? "Cancelled." : failure.message || "Something went wrong."
       if (applied) {
         // The reconstruction worked; only the visual check failed.
-        setPrevious(before)
         setError(`The visual check didn't finish (${message}) The reconstruction is shown without it.`)
       } else {
         setError(scene ? `${message} The previous version is kept.` : message)
@@ -173,11 +189,23 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
     }
   }
 
-  function undo() {
-    if (!previous) return
-    latest.current.onApply({ scene: previous.scene, svg: previous.svg })
-    setWarnings(previous.warnings)
-    setPrevious(null)
+  function restoreOriginal() {
+    const original = visual?.original_scene
+    if (!original || !history) return
+    if (!window.confirm("Replace the current diagram with the version first generated from the image? You can undo this.")) return
+    changeHistory(commit(history, normalizeScene(original), "Restore original", "restore"))
+  }
+
+  function openEditor() {
+    if (!history) return
+    setEditing({ history })
+  }
+
+  function discardEdits() {
+    if (!editing) return
+    if (editing.history !== history && !window.confirm("Discard the changes made in the editor?")) return
+    changeHistory(editing.history)
+    setEditing(null)
   }
 
   async function copySvg() {
@@ -279,9 +307,9 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
         onChange={(event) => setInstruction(event.target.value)}
         rows={2}
         disabled={busy}
-        placeholder={scene ? "Describe a change, e.g. make the tangent dashed and label the centre O" : "Optional note for the model, e.g. this is a velocity–time graph"}
+        placeholder="Optional note for the model when reconstructing, e.g. this is a velocity–time graph"
         className="min-h-[56px] resize-y rounded-xl border border-[#3b2a22]/55 bg-white/[0.035] px-3 py-2 text-[13px] leading-relaxed text-[#e5e2e1] outline-none placeholder:text-[#6f6258] focus:border-[#ffb595]/40"
-        aria-label="Note or change for the SVG reconstruction"
+        aria-label="Note for the SVG reconstruction"
       />
 
       <div className="flex flex-wrap items-center gap-2">
@@ -296,8 +324,8 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
             </button>
             {scene && (
               <>
-                <button type="button" disabled={!instruction.trim()} onClick={() => runJob("edit")} className={quietButton}>
-                  Apply change
+                <button type="button" onClick={openEditor} className={primaryButton}>
+                  <PenLine className="size-4" /> Open editor
                 </button>
                 <button type="button" disabled={!source} onClick={() => runJob("refine")} className={quietButton} title={source ? "Compare the render with the original once more and fix differences" : "Add the original image to run a visual check"}>
                   <RefreshCw className="size-4" /> Check against image
@@ -307,9 +335,21 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
             <button type="button" onClick={() => fileRef.current?.click()} className={quietButton}>
               <ImagePlus className="size-4" /> {source ? "Replace image" : "Choose image"}
             </button>
-            {previous && (
-              <button type="button" onClick={undo} className={quietButton}>
-                <Undo2 className="size-4" /> Undo
+            {history && (
+              <>
+                <button type="button" disabled={!canUndo(history)} onClick={() => changeHistory(undo(history))} className={quietButton} aria-label="Undo"
+                  title={canUndo(history) ? `Undo ${history.entries[history.index].label}` : "Nothing to undo"}>
+                  <Undo2 className="size-4" />
+                </button>
+                <button type="button" disabled={!canRedo(history)} onClick={() => changeHistory(redo(history))} className={quietButton} aria-label="Redo"
+                  title={canRedo(history) ? `Redo ${history.entries[history.index + 1].label}` : "Nothing to redo"}>
+                  <Redo2 className="size-4" />
+                </button>
+              </>
+            )}
+            {visual?.original_scene && history && (
+              <button type="button" onClick={restoreOriginal} className={quietButton} title="Go back to the version generated from the image (undoable)">
+                <RotateCcw className="size-4" /> Restore original
               </button>
             )}
             {svg && (
@@ -354,6 +394,18 @@ export function SvgVisualEditor({ visual, subjectId, onApply }) {
             {JSON.stringify(scene, null, 2)}
           </pre>
         </details>
+      )}
+
+      {editing && history && (
+        <DiagramEditor
+          history={history}
+          onHistory={changeHistory}
+          onDone={() => setEditing(null)}
+          onDiscard={discardEdits}
+          subjectId={subjectId}
+          sourceImage={source?.dataUrl || null}
+          originalScene={visual?.original_scene || null}
+        />
       )}
     </div>
   )

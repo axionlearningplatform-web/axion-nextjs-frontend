@@ -163,12 +163,51 @@ function smoothPath(points) {
 
 // ---------------------------------------------------------------- renderer
 
+const FONTS = {
+  serif: "'Times New Roman', 'STIX Two Text', serif",
+  sans: "'Helvetica Neue', Arial, sans-serif",
+  mono: "'SFMono-Regular', Menlo, monospace",
+}
+// Objects whose rotation is a visual transform (their geometry has no shared points).
+export const TRANSFORM_ROTATABLE = new Set(["text", "rect", "path"])
+const HIT_TYPES = new Set(["line", "polyline", "polygon", "circle", "ellipse", "arc", "rect", "curve", "path", "function", "angle", "axes"])
+const SAFE_ID = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
+
+/** "x_1", "v^{2}", "F_{net}" → runs with a baseline shift (-1 sub, 1 sup). Plain text is one run. */
+export function richTextRuns(content) {
+  const runs = []
+  let i = 0, plain = ""
+  const flush = () => { if (plain) runs.push({ text: plain, shift: 0 }); plain = "" }
+  while (i < content.length) {
+    const c = content[i]
+    if ((c === "_" || c === "^") && i + 1 < content.length) {
+      let body, next
+      if (content[i + 1] === "{") {
+        const close = content.indexOf("}", i + 2)
+        if (close < 0) { plain += c; i++; continue }
+        body = content.slice(i + 2, close); next = close + 1
+      } else { body = content[i + 1]; next = i + 2 }
+      if (!body) { plain += c; i++; continue }
+      flush()
+      runs.push({ text: body, shift: c === "_" ? -1 : 1 })
+      i = next
+      continue
+    }
+    plain += c; i++
+  }
+  flush()
+  return runs
+}
+
 /**
- * @param {object} scene  the model's JSON scene
- * @param {{palette?: "css"|"print"}} options
- * @returns {{svg: string, warnings: string[], width: number, height: number}}
+ * @param {object} scene  the JSON scene (see model.js)
+ * @param {{palette?: "css"|"print", annotate?: boolean}} options
+ *   annotate: editor only — wraps each object in <g data-el="id"> with an invisible wide hit area.
+ *   Never used for the SVG that is saved/shown to students.
+ * @returns {{svg: string, inner: string, viewBox: number[], warnings: string[], width: number, height: number,
+ *            layout: Object<string, {bbox: number[], geom: object, rotate: number}>}}
  */
-export function renderScene(scene, { palette = "css" } = {}) {
+export function renderScene(scene, { palette = "css", annotate = false } = {}) {
   const warnings = []
   const warn = (message) => { if (warnings.length < 30 && !warnings.includes(message)) warnings.push(message) }
   if (!scene || typeof scene !== "object" || !Array.isArray(scene.elements)) {
@@ -199,11 +238,19 @@ export function renderScene(scene, { palette = "css" } = {}) {
 
   // --- bounds (so nothing is clipped)
   const bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }
+  // Each object collects its own bounds (so rotation/offset can be applied), then they merge in.
+  let elBounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }
   const grow = (p, pad = 0) => {
     if (!p || !finite(p[0]) || !finite(p[1])) return
-    bounds.x0 = Math.min(bounds.x0, p[0] - pad); bounds.y0 = Math.min(bounds.y0, p[1] - pad)
-    bounds.x1 = Math.max(bounds.x1, p[0] + pad); bounds.y1 = Math.max(bounds.y1, p[1] + pad)
+    elBounds.x0 = Math.min(elBounds.x0, p[0] - pad); elBounds.y0 = Math.min(elBounds.y0, p[1] - pad)
+    elBounds.x1 = Math.max(elBounds.x1, p[0] + pad); elBounds.y1 = Math.max(elBounds.y1, p[1] + pad)
   }
+  const mergeBounds = (b) => {
+    bounds.x0 = Math.min(bounds.x0, b.x0); bounds.y0 = Math.min(bounds.y0, b.y0)
+    bounds.x1 = Math.max(bounds.x1, b.x1); bounds.y1 = Math.max(bounds.y1, b.y1)
+  }
+  const layout = {}
+  let geom = null
 
   // --- point resolution (lazy, any order, cycle-safe)
   const resolved = new Map()
@@ -326,7 +373,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
     return { attrs, stroke, width }
   }
 
-  function arrowHead(tip, from, stroke, width) {
+  function arrowHead(tip, from, stroke, width, style = "filled") {
     const len = 7 + width * 2.2, half = 3.2 + width * 1.1
     const d = dist(tip, from)
     if (d < 1e-6) return ""
@@ -334,14 +381,19 @@ export function renderScene(scene, { palette = "css" } = {}) {
     const base = [tip[0] - ux * len, tip[1] - uy * len]
     const left = [base[0] - uy * half, base[1] + ux * half], right = [base[0] + uy * half, base[1] - ux * half]
     grow(tip, 2)
-    return `<path d="M ${fmt(tip[0])} ${fmt(tip[1])} L ${fmt(left[0])} ${fmt(left[1])} L ${fmt(right[0])} ${fmt(right[1])} Z" fill="${stroke === "none" ? colour("line", "line") : stroke}" stroke="none"/>`
+    const paint = stroke === "none" ? colour("line", "line") : stroke
+    if (style === "open") {
+      return `<path d="M ${fmt(left[0])} ${fmt(left[1])} L ${fmt(tip[0])} ${fmt(tip[1])} L ${fmt(right[0])} ${fmt(right[1])}" fill="none" stroke="${paint}" stroke-width="${fmt(width)}" stroke-linecap="round" stroke-linejoin="round"/>`
+    }
+    return `<path d="M ${fmt(tip[0])} ${fmt(tip[1])} L ${fmt(left[0])} ${fmt(left[1])} L ${fmt(right[0])} ${fmt(right[1])} Z" fill="${paint}" stroke="none"/>`
   }
 
   function arrows(el, start, startDir, end, endDir, stroke, width) {
     const mode = el.arrow
+    const style = el.arrow_style === "open" ? "open" : "filled"
     let s = ""
-    if (mode === "end" || mode === "both") s += arrowHead(end, endDir, stroke, width)
-    if (mode === "start" || mode === "both") s += arrowHead(start, startDir, stroke, width)
+    if (mode === "end" || mode === "both") s += arrowHead(end, endDir, stroke, width, style)
+    if (mode === "start" || mode === "both") s += arrowHead(start, startDir, stroke, width, style)
     return s
   }
 
@@ -354,10 +406,52 @@ export function renderScene(scene, { palette = "css" } = {}) {
     const x = at[0] + num(el.dx, 0), y = at[1] + num(el.dy, 0)
     const fill = colour(el.color ?? el.fill ?? "text", "text")
     const italic = el.italic ?? /^[A-Za-zα-ωΑ-Ω]('|′)?$/.test(content.trim())
-    const width = content.length * size * 0.56
+    const runs = richTextRuns(content)
+    const visibleLength = runs.reduce((n, run) => n + run.text.length * (run.shift ? 0.7 : 1), 0)
+    const width = visibleLength * size * 0.56
     const left = anchor === "start" ? x : anchor === "end" ? x - width : x - width / 2
     grow([left, y - size * 0.8]); grow([left + width, y + size * 0.35])
-    return `<text x="${fmt(x)}" y="${fmt(y)}" font-size="${fmt(size)}" text-anchor="${anchor}" dominant-baseline="middle" font-family="'Times New Roman', 'STIX Two Text', serif"${italic ? ' font-style="italic"' : ""} fill="${fill}" stroke="${colour("bg", "bg")}" stroke-width="${fmt(size * 0.22)}" paint-order="stroke" stroke-linejoin="round">${escapeXml(content)}</text>`
+    const font = FONTS[el.font] || FONTS.serif
+    const weight = el.bold ? ' font-weight="bold"' : ""
+    let body
+    if (runs.length === 1 && !runs[0].shift) {
+      body = escapeXml(runs[0].text)
+    } else {
+      // Every run is a <tspan> (no loose text between them); dy moves relative to the previous run.
+      let offset = 0
+      body = runs.map((run) => {
+        const target = run.shift === 1 ? -size * 0.38 : run.shift === -1 ? size * 0.28 : 0
+        const dy = target - offset
+        offset = target
+        const attrs = (Math.abs(dy) > 1e-6 ? ` dy="${fmt(dy)}"` : "") + (run.shift ? ` font-size="${fmt(size * 0.7)}"` : "")
+        return `<tspan${attrs}>${escapeXml(run.text)}</tspan>`
+      }).join("")
+    }
+    return `<text x="${fmt(x)}" y="${fmt(y)}" font-size="${fmt(size)}" text-anchor="${anchor}" dominant-baseline="middle" font-family="${font}"${italic ? ' font-style="italic"' : ""}${weight} fill="${fill}" stroke="${colour("bg", "bg")}" stroke-width="${fmt(size * 0.22)}" paint-order="stroke" stroke-linejoin="round">${body}</text>`
+  }
+
+  /** Axis-aligned box [x0, y0, x1, y1] of a closed shape (for a region's bounds), or null. */
+  function shapeBox(id) {
+    const el = byId.get(id)
+    if (!el) return null
+    if (el.type === "circle") {
+      const g = geometry(id)
+      return g ? [g.c[0] - g.r, g.c[1] - g.r, g.c[0] + g.r, g.c[1] + g.r] : null
+    }
+    if (el.type === "ellipse") {
+      const c = point(el.center), r = Math.max(num(el.rx, 10), num(el.ry, 10))
+      return c ? [c[0] - r, c[1] - r, c[0] + r, c[1] + r] : null
+    }
+    if (el.type === "rect") {
+      const x = num(el.x, 0), y = num(el.y, 0), w = num(el.w, 0), h = num(el.h, 0)
+      return [Math.min(x, x + w), Math.min(y, y + h), Math.max(x, x + w), Math.max(y, y + h)]
+    }
+    if (el.type === "polygon" || el.type === "polyline") {
+      const pts = (el.points || []).map(point).filter(Boolean)
+      if (!pts.length) return null
+      return [Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1])), Math.max(...pts.map((p) => p[0])), Math.max(...pts.map((p) => p[1]))]
+    }
+    return null
   }
 
   /** Closed-shape outline (for regions): returns an SVG element string without style, or null. */
@@ -409,6 +503,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
     s += `<line x1="${fmt(y0[0])}" y1="${fmt(y0[1])}" x2="${fmt(y1[0])}" y2="${fmt(y1[1])}" ${attrs}/>`
     s += arrowHead(x1, x0, stroke, width) + arrowHead(y1, y0, stroke, width)
     grow(x0); grow(x1); grow(y0); grow(y1)
+    geom = { origin: a.origin, ux: a.ux, uy: a.uy }
     if (el.ticks !== false) {
       const step = (lo, hi) => Math.max(1, Math.ceil((hi - lo) / 20))
       const sx = step(a.xmin, a.xmax), sy = step(a.ymin, a.ymax)
@@ -452,12 +547,16 @@ export function renderScene(scene, { palette = "css" } = {}) {
     const d = segments.map((seg) => `M ${seg.map((p) => `${fmt(p[0])} ${fmt(p[1])}`).join(" L ")}`).join(" ")
     segments.flat().forEach((p) => grow(p))
     const first = segments[0], last = segments[segments.length - 1]
+    geom = {}
     out.push(`<path d="${d}" ${attrs}/>` + arrows(el, first[0], first[1], last[last.length - 1], last[last.length - 2], stroke, width))
   }
 
   // --- elements (array order = layer order; axes are resolved first so graph points work everywhere)
   for (const el of elements) {
-    if (!el || typeof el !== "object") continue
+    if (!el || typeof el !== "object" || el.hidden) continue
+    const start = out.length
+    elBounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity }
+    geom = null
     try {
       switch (el.type) {
         case "axes": drawAxes(el); break
@@ -465,6 +564,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
         case "line": {
           let p = point(el.from), q = point(el.to)
           if (!p || !q) { warn("A line with a missing end point was skipped."); break }
+          geom = { from: p, to: q }
           if (el.extend) [p, q] = clipInfinite(p, q, canvas)
           const { attrs, stroke, width } = strokeAttrs(el)
           grow(p); grow(q)
@@ -479,6 +579,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
           const closed = el.type === "polygon" || el.closed
           const { attrs, stroke, width } = strokeAttrs(el)
           pts.forEach((p) => grow(p))
+          geom = { points: (el.points || []).map(point) }
           const list = pts.map((p) => `${fmt(p[0])},${fmt(p[1])}`).join(" ")
           out.push(`<${closed ? "polygon" : "polyline"} points="${list}" ${attrs}/>` +
             (closed ? "" : arrows(el, pts[0], pts[1], pts[pts.length - 1], pts[pts.length - 2], stroke, width)))
@@ -489,6 +590,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
           if (!g) { warn("A circle without a valid centre/radius was skipped."); break }
           const { attrs } = strokeAttrs(el)
           grow(g.c, g.r)
+          geom = { center: g.c, r: g.r }
           out.push(`<circle cx="${fmt(g.c[0])}" cy="${fmt(g.c[1])}" r="${fmt(g.r)}" ${attrs}/>`)
           break
         }
@@ -498,6 +600,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
           const rx = clamp(num(el.rx, 10), 0.1, LIMIT), ry = clamp(num(el.ry, 10), 0.1, LIMIT)
           const { attrs } = strokeAttrs(el)
           grow(c, Math.max(rx, ry))
+          geom = { center: c, rx, ry }
           out.push(`<ellipse cx="${fmt(c[0])}" cy="${fmt(c[1])}" rx="${fmt(rx)}" ry="${fmt(ry)}" transform="rotate(${fmt(-num(el.rotate, 0))} ${fmt(c[0])} ${fmt(c[1])})" ${attrs}/>`)
           break
         }
@@ -511,6 +614,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
           const { attrs, stroke, width } = strokeAttrs(el)
           for (let t = 0; t <= sweep; t += 15) grow(polar(c, r, start + t))
           grow(q)
+          geom = { center: c, r, start, end }
           const nearEnd = polar(c, r, start + sweep - 4), nearStart = polar(c, r, start + 4)
           out.push(`<path d="M ${fmt(p[0])} ${fmt(p[1])} A ${fmt(r)} ${fmt(r)} 0 ${sweep > 180 ? 1 : 0} 0 ${fmt(q[0])} ${fmt(q[1])}" ${attrs}/>` +
             arrows(el, p, nearStart, q, nearEnd, stroke, width))
@@ -521,6 +625,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
           if ([x, y, w, h].some((v) => v === null)) break
           const { attrs } = strokeAttrs(el)
           grow([x, y]); grow([x + w, y + h])
+          geom = { x, y, w, h }
           out.push(`<rect x="${fmt(Math.min(x, x + w))}" y="${fmt(Math.min(y, y + h))}" width="${fmt(Math.abs(w))}" height="${fmt(Math.abs(h))}" rx="${fmt(clamp(num(el.rx, 0), 0, 500))}" ${attrs}/>`)
           break
         }
@@ -529,6 +634,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
           if (pts.length < 2) break
           const { attrs, stroke, width } = strokeAttrs(el)
           pts.forEach((p) => grow(p))
+          geom = { points: (el.points || []).map(point) }
           out.push(`<path d="${smoothPath(pts)}" ${attrs}/>` + arrows(el, pts[0], pts[1], pts[pts.length - 1], pts[pts.length - 2], stroke, width))
           break
         }
@@ -537,6 +643,7 @@ export function renderScene(scene, { palette = "css" } = {}) {
           const nums = (el.d.match(/-?\d*\.?\d+(?:e[+-]?\d+)?/gi) || []).map(Number)
           if (nums.some((n) => !finite(n))) { warn("A path with out-of-range numbers was skipped."); break }
           for (let k = 0; k + 1 < nums.length; k += 2) grow([nums[k], nums[k + 1]]) // approximate bounds
+          geom = {}
           out.push(`<path d="${el.d}" ${strokeAttrs(el).attrs}/>`)
           break
         }
@@ -556,12 +663,14 @@ export function renderScene(scene, { palette = "css" } = {}) {
             out.push(`<path d="M ${fmt(p[0])} ${fmt(p[1])} A ${fmt(r)} ${fmt(r)} 0 0 0 ${fmt(q[0])} ${fmt(q[1])}" ${attrs}/>`)
           }
           grow(b, r)
+          geom = { vertex: b }
           if (el.label) out.push(textNode(polar(b, r + 13, a1 + sweep / 2), { text: el.label, size: num(el.size, 15) }))
           break
         }
         case "text": {
           const at = point(el.at)
           if (!at) { warn(`The label "${String(el.text).slice(0, 20)}" has no position.`); break }
+          geom = { at }
           out.push(textNode(at, el))
           break
         }
@@ -584,6 +693,13 @@ export function renderScene(scene, { palette = "css" } = {}) {
             body = `<g mask="url(#${id})">${body}</g>`
           }
           out.push(`<g opacity="${fmt(opacity)}">${body}</g>`)
+          // Bounds: where the "inside" shapes overlap.
+          const boxes = (el.inside || []).map(shapeBox).filter(Boolean)
+          if (boxes.length) {
+            const box = boxes.reduce((a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])])
+            if (box[0] <= box[2] && box[1] <= box[3]) { grow([box[0], box[1]]); grow([box[2], box[3]]) }
+          }
+          geom = {}
           break
         }
         default:
@@ -591,6 +707,51 @@ export function renderScene(scene, { palette = "css" } = {}) {
       }
     } catch {
       warn(`An element of type "${String(el.type).slice(0, 20)}" could not be drawn.`)
+      out.length = start
+    }
+    const markup = out.splice(start).join("")
+    if (!markup) continue
+    finishElement(el, markup)
+  }
+
+  // Rotation/offset (visual transforms) + editor annotation, then bounds merge and layout.
+  function finishElement(el, markup) {
+    let b = Number.isFinite(elBounds.x0) ? { ...elBounds } : null
+    const rotate = TRANSFORM_ROTATABLE.has(el.type) ? num(el.rotate, 0) : 0
+    const offset = el.type === "path" && Array.isArray(el.offset) ? [num(el.offset[0], 0), num(el.offset[1], 0)] : [0, 0]
+    let transform = ""
+    if (b && (rotate || offset[0] || offset[1])) {
+      const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2
+      const parts = []
+      if (offset[0] || offset[1]) parts.push(`translate(${fmt(offset[0])} ${fmt(offset[1])})`)
+      if (rotate) parts.push(`rotate(${fmt(-rotate)} ${fmt(cx)} ${fmt(cy)})`)
+      transform = parts.join(" ")
+      const t = deg(-rotate)
+      const corners = [[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]].map(([x, y]) => {
+        const rx = cx + (x - cx) * Math.cos(t) - (y - cy) * Math.sin(t)
+        const ry = cy + (x - cx) * Math.sin(t) + (y - cy) * Math.cos(t)
+        return [rx + offset[0], ry + offset[1]]
+      })
+      b = {
+        x0: Math.min(...corners.map((c) => c[0])), x1: Math.max(...corners.map((c) => c[0])),
+        y0: Math.min(...corners.map((c) => c[1])), y1: Math.max(...corners.map((c) => c[1])),
+      }
+    }
+    if (b) mergeBounds(b)
+    const id = typeof el.id === "string" && SAFE_ID.test(el.id) ? el.id : null
+    if (id && b) layout[id] = { bbox: [b.x0, b.y0, b.x1, b.y1], geom: geom || {}, rotate, offset }
+    if (annotate && id) {
+      // Invisible wide stroke copy so thin lines are easy to pick (editor only).
+      const hit = HIT_TYPES.has(el.type)
+        ? `<g pointer-events="stroke" class="hit">${markup
+            .replace(/stroke="[^"]*"/g, 'stroke="transparent"')
+            .replace(/stroke-width="[^"]*"/g, 'stroke-width="14"')
+            .replace(/ fill="[^"]*"/g, ' fill="none"')
+            .replace(/ stroke-dasharray="[^"]*"/g, "")}</g>`
+        : ""
+      out.push(`<g data-el="${id}"${transform ? ` transform="${transform}"` : ""}>${markup}${hit}</g>`)
+    } else {
+      out.push(transform ? `<g transform="${transform}">${markup}</g>` : markup)
     }
   }
 
@@ -601,13 +762,13 @@ export function renderScene(scene, { palette = "css" } = {}) {
   const vb = [bounds.x0 - pad, bounds.y0 - pad, bounds.x1 - bounds.x0 + 2 * pad, bounds.y1 - bounds.y0 + 2 * pad]
   const label = escapeXml(String(scene.description || "Diagram").slice(0, 300))
   const background = palette === "print" ? `<rect x="${fmt(vb[0])}" y="${fmt(vb[1])}" width="${fmt(vb[2])}" height="${fmt(vb[3])}" fill="#ffffff"/>` : ""
+  const inner = (defs.length ? `<defs>${defs.join("")}</defs>` : "") + out.join("")
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb.map(fmt).join(" ")}" width="${fmt(vb[2])}" height="${fmt(vb[3])}" role="img" aria-label="${label}" class="axion-svg-diagram">` +
     `<title>${label}</title>` +
-    (defs.length ? `<defs>${defs.join("")}</defs>` : "") +
-    background + out.join("") +
+    background + inner +
     `</svg>`
-  return { svg, warnings, width: vb[2], height: vb[3] }
+  return { svg, inner, viewBox: vb, warnings, width: vb[2], height: vb[3], layout }
 }
 
 /** Rasterise a scene (print palette, white background) to a PNG data URL for the model to compare. */

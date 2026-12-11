@@ -694,6 +694,8 @@ function SampleSolutionEditor({
 
 function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = null }) {
   const normalized = Array.isArray(visuals) ? visuals : []
+  // "Clear editor" on an SVG visual remounts its editor, so its undo history starts fresh too.
+  const [clears, setClears] = useState({})
 
   function updateVisual(index, updates) {
     const next = [...normalized]
@@ -750,6 +752,7 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
           <div className="grid gap-3 border-t border-[#3b2a22]/55 p-4">
             {isSvgVisual(visual) ? (
               <SvgVisualEditor
+                key={`${visual.id}:${clears[visual.id] || 0}`}
                 visual={visual}
                 subjectId={subjectId}
                 onApply={(patch) => updateVisual(index, patch)}
@@ -774,12 +777,15 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
                 size="sm"
                 type="button"
                 variant="outline"
-                onClick={() => updateVisual(
-                  index,
-                  isSvgVisual(visual)
-                    ? { svg: "", scene: null, alt_description: "" }
-                    : { code: "", svg: "", alt_description: "", ai_spec: null }
-                )}
+                onClick={() => {
+                  if (isSvgVisual(visual)) setClears((current) => ({ ...current, [visual.id]: (current[visual.id] || 0) + 1 }))
+                  updateVisual(
+                    index,
+                    isSvgVisual(visual)
+                      ? { svg: "", scene: null, original_scene: null, alt_description: "" }
+                      : { code: "", svg: "", alt_description: "", ai_spec: null }
+                  )
+                }}
               >
                 Clear editor
               </Button>
