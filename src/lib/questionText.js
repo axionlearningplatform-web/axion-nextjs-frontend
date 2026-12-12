@@ -42,6 +42,21 @@ export function partVisuals(part) {
   }
 }
 
+/** A diagram with something to show: TikZ code, or a generated SVG. */
+export function hasVisualContent(visual) {
+  return Boolean(String(visual?.code || "").trim() || visual?.svg)
+}
+
+/** A multiple choice option may be text, a diagram, or both. */
+export function optionHasContent(option) {
+  return Boolean(String(option?.text || "").trim()) || (option?.tikz_visuals || []).some(hasVisualContent)
+}
+
+/** Diagram options sit two to a row on wide screens: A, B over C, D. */
+export function optionsGridClass(options) {
+  return (options || []).some((option) => (option?.tikz_visuals || []).some(hasVisualContent)) ? "sm:grid-cols-2" : ""
+}
+
 const MATH_ENV = "(?:align|gather|equation|eqnarray|multline|alignat|flalign)\\*?|aligned|gathered|split|cases|array|[pbvBV]?matrix|smallmatrix"
 const MATH = new RegExp(
   [

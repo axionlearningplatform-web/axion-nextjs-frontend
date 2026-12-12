@@ -31,7 +31,8 @@ import { useAuth } from "@/components/authProvider"
 import SaveQuestionModal from "@/components/favourites/SaveQuestionModal"
 import fetcher from "@/lib/fetcher"
 import { cn, createId as createUploadId } from "@/lib/utils"
-import { BOOKLET_MACROS, formatQuestionText, partLabel, partVisuals } from "@/lib/questionText"
+import { BOOKLET_MACROS, formatQuestionText, optionsGridClass, partLabel, partVisuals } from "@/lib/questionText"
+import { McqOptionDiagrams } from "@/components/McqOptionDiagrams"
 import { uniqueSvgIds } from "@/lib/svgIds"
 import { subjectIsMathematics } from "@/lib/subjectMath"
 import { exportStrokeDataForStorage } from "@/services/handwriting/answer_export"
@@ -2279,7 +2280,7 @@ function QuestionView({
             ))}
 
             {isMcq && (
-              <div className="mt-10 grid gap-3">
+              <div className={cn("mt-10 grid gap-3", optionsGridClass(question.mcq_options))}>
                 {(question.mcq_options || []).map((option, index) => {
                   const answerLetter = option.answer_letter || option.letter || String.fromCharCode(65 + index)
                   const displayLetter = option.display_letter || String.fromCharCode(65 + index)
@@ -2313,15 +2314,20 @@ function QuestionView({
                       >
                         {displayLetter}
                       </span>
-                      <MarkdownMath className="font-serif text-[17px] leading-relaxed text-[#d8d0c8] md:text-[18px]">
-                        {option.text}
-                      </MarkdownMath>
+                      <div className="min-w-0 flex-1">
+                        {option.text && (
+                          <MarkdownMath className="font-serif text-[17px] leading-relaxed text-[#d8d0c8] md:text-[18px]">
+                            {option.text}
+                          </MarkdownMath>
+                        )}
+                        <McqOptionDiagrams option={option} />
+                      </div>
                     </button>
                   )
                 })}
-                <McqResultCard result={markingResult} />
+                <div className="col-span-full empty:hidden"><McqResultCard result={markingResult} /></div>
                 {markingError && (
-                  <p className="rounded-[4px] border border-[#d99658]/25 bg-[#d99658]/10 px-4 py-3 text-[13px] text-[#d99658]">
+                  <p className="col-span-full rounded-[4px] border border-[#d99658]/25 bg-[#d99658]/10 px-4 py-3 text-[13px] text-[#d99658]">
                     {markingError}
                   </p>
                 )}

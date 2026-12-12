@@ -8,7 +8,8 @@ import { ArrowLeft, Keyboard, Loader2, Pencil, RotateCcw, Sigma } from "lucide-r
 import HandwritingCanvas from "@/components/answering/HandwritingCanvas"
 import SaveQuestionModal from "@/components/favourites/SaveQuestionModal"
 import fetcher from "@/lib/fetcher"
-import { partLabel, partVisuals } from "@/lib/questionText"
+import { optionsGridClass, partLabel, partVisuals } from "@/lib/questionText"
+import { McqOptionDiagrams } from "@/components/McqOptionDiagrams"
 import { cn } from "@/lib/utils"
 import {
   Attachment,
@@ -282,7 +283,7 @@ export default function FavouriteQuestionPage() {
             ))}
 
             {isMcq && (
-              <div className="mt-10 grid gap-3">
+              <div className={cn("mt-10 grid gap-3", optionsGridClass(question.mcq_options))}>
                 {(question.mcq_options || []).map((option, index) => {
                   const letter = option.letter || String.fromCharCode(65 + index)
                   return (
@@ -293,9 +294,14 @@ export default function FavouriteQuestionPage() {
                       <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-white/[0.08] text-sm font-semibold text-[#6f6861]">
                         {letter}
                       </span>
-                      <MarkdownMath className="font-serif text-[17px] leading-relaxed text-[#d8d0c8] md:text-[18px]">
-                        {option.text}
-                      </MarkdownMath>
+                      <div className="min-w-0 flex-1">
+                        {option.text && (
+                          <MarkdownMath className="font-serif text-[17px] leading-relaxed text-[#d8d0c8] md:text-[18px]">
+                            {option.text}
+                          </MarkdownMath>
+                        )}
+                        <McqOptionDiagrams option={option} />
+                      </div>
                     </div>
                   )
                 })}

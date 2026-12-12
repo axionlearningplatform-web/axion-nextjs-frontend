@@ -7,7 +7,7 @@ import {
   Card,
   CardContent,
 } from "@/components/ui/card"
-import { partLabel, partVisuals } from "@/lib/questionText"
+import { hasVisualContent, optionsGridClass, partLabel, partVisuals } from "@/lib/questionText"
 import { uniqueSvgIds } from "@/lib/svgIds"
 import { cn } from "@/lib/utils"
 import { LatexSegmentPreview } from "@/components/questionEditor/LatexSegmentPreview"
@@ -400,7 +400,7 @@ function PreviewPanelBase({
             <Visuals visuals={stemVisuals} />
 
             {isMcq && (
-              <div className="mt-7 grid gap-2">
+              <div className={cn("mt-7 grid gap-2", optionsGridClass(mcqOptions))}>
                 {(mcqOptions || []).map((option, index) => {
                   const letter = option.letter || String.fromCharCode(65 + index)
                   const selected = correctOption && letter === correctOption
@@ -424,7 +424,12 @@ function PreviewPanelBase({
                       >
                         {letter}
                       </span>
-                      <MarkdownBlock>{option.text || `Option ${letter}`}</MarkdownBlock>
+                      <div className="min-w-0 flex-1">
+                        {(option.text || !option.tikz_visuals?.some(hasVisualContent)) && (
+                          <MarkdownBlock>{option.text || `Option ${letter}`}</MarkdownBlock>
+                        )}
+                        <Visuals visuals={option.tikz_visuals} />
+                      </div>
                     </div>
                   )
                 })}

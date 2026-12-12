@@ -11,6 +11,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 
+import { optionHasContent } from "@/lib/questionText"
 import { uniqueSvgIds } from "@/lib/svgIds"
 import { cn, createId } from "@/lib/utils"
 import fetcher from "@/lib/fetcher"
@@ -133,6 +134,7 @@ const emptyMcqOption = (index = 0) => ({
   id: createId(),
   letter: String.fromCharCode(65 + index),
   text: "",
+  tikz_visuals: [],
 })
 
 const defaultMcqOptions = () => [0, 1, 2, 3].map(emptyMcqOption)
@@ -1185,12 +1187,15 @@ function McqOptionsEditor({
   onCorrectOptionChange,
   shuffleOptions,
   onShuffleOptionsChange,
+  subjectId = null,
+  questionId = null,
 }) {
   const normalized = normalizeOptionLetters(options)
+  const [opened, setOpened] = useState({})
 
-  function updateOption(index, text) {
+  function updateOption(index, patch) {
     const next = [...normalized]
-    next[index] = { ...next[index], text }
+    next[index] = { ...next[index], ...patch }
     onOptionsChange(next)
   }
 
@@ -1208,8 +1213,11 @@ function McqOptionsEditor({
       <div className="grid gap-3">
         {normalized.map((option, index) => {
           const selected = option.letter === correctOption
+          const key = option.id || option.letter
+          const visuals = option.tikz_visuals || []
+          const diagramsOpen = visuals.length > 0 && Boolean(opened[key])
           return (
-            <div className="grid grid-cols-[38px_minmax(0,1fr)_34px] items-center gap-2" key={option.id || option.letter}>
+            <div className="grid grid-cols-[38px_minmax(0,1fr)_34px] items-center gap-2" key={key}>
               <button
                 className={cn(
                   "inline-flex size-9 items-center justify-center rounded-[4px] border text-sm font-semibold transition-colors",
@@ -1228,8 +1236,8 @@ function McqOptionsEditor({
                 className="min-h-[58px] p-3 text-sm text-[#e0d8d0]"
                 toolbarHint={`Option ${option.letter}`}
                 value={option.text || ""}
-                onValueChange={(value) => updateOption(index, value)}
-                placeholder={`Option ${option.letter}`}
+                onValueChange={(value) => updateOption(index, { text: value })}
+                placeholder={visuals.length ? `Text for option ${option.letter} (optional)` : `Option ${option.letter}`}
               />
               <Button
                 className="size-9 rounded-full p-0"
@@ -1242,6 +1250,32 @@ function McqOptionsEditor({
               >
                 <Trash2 className="size-4" />
               </Button>
+              <div className="col-start-2 grid min-w-0 gap-3">
+                <button
+                  aria-expanded={diagramsOpen}
+                  className="flex min-h-8 w-fit items-center gap-1.5 text-[12px] text-[#8c8178] transition-colors hover:text-[#dba476]"
+                  type="button"
+                  onClick={() => {
+                    if (!visuals.length) updateOption(index, { tikz_visuals: [emptyTikzVisual()] })
+                    setOpened((current) => ({ ...current, [key]: !diagramsOpen }))
+                  }}
+                >
+                  {visuals.length
+                    ? <ChevronDown className={cn("size-3.5 transition-transform", diagramsOpen && "rotate-180")} />
+                    : <Plus className="size-3.5" />}
+                  {visuals.length
+                    ? `${visuals.length === 1 ? "Diagram" : `${visuals.length} diagrams`} in option ${option.letter}`
+                    : `Use a diagram for option ${option.letter}`}
+                </button>
+                {diagramsOpen && (
+                  <TikzVisualsEditor
+                    visuals={visuals}
+                    onChange={(value) => updateOption(index, { tikz_visuals: value })}
+                    subjectId={subjectId}
+                    questionId={questionId}
+                  />
+                )}
+              </div>
             </div>
           )
         })}
@@ -1633,11 +1667,15 @@ export function QuestionEditor({
     }
 
     if (isMcq) {
-      const filledOptions = normalizeOptionLetters(mcqOptions).filter((option) => String(option.text || "").trim())
+      const filledOptions = normalizeOptionLetters(mcqOptions).filter(optionHasContent)
       if (filledOptions.length < 2) return "Add at least two multiple choice options."
       if (!correctOption || !filledOptions.some((option) => option.letter === correctOption)) {
         return "Select the correct multiple choice answer."
       }
+      const optionWithEmptySvg = normalizeOptionLetters(mcqOptions).find((option) => hasEmptySvgVisual(option.tikz_visuals))
+      if (optionWithEmptySvg) return `Generate the SVG visual in option ${optionWithEmptySvg.letter} from its image, or remove it.`
+      const optionWithoutAlt = normalizeOptionLetters(mcqOptions).find((option) => hasTikzVisualMissingAltDescription(option.tikz_visuals))
+      if (optionWithoutAlt) return `Add an alt description for the diagram in option ${optionWithoutAlt.letter}.`
       return ""
     }
 
@@ -1897,7 +1935,7 @@ export function QuestionEditor({
                   <div className="grid gap-4">
                     <DropdownSection
                       title="Multiple Choice Options"
-                      summary={`${normalizeOptionLetters(mcqOptions).filter((item) => String(item.text || "").trim()).length} added`}
+                      summary={`${normalizeOptionLetters(mcqOptions).filter(optionHasContent).length} added`}
                       defaultOpen
                     >
                       <McqOptionsEditor
@@ -1913,6 +1951,8 @@ export function QuestionEditor({
                         }}
                         shuffleOptions={shuffleOptions}
                         onShuffleOptionsChange={setShuffleOptions}
+                        subjectId={subjectId ? Number(subjectId) : null}
+                        questionId={initialData?.id || null}
                       />
                     </DropdownSection>
                     <DropdownSection

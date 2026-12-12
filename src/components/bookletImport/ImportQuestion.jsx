@@ -221,25 +221,37 @@ function Details({ question, batchId, decisions, onDecide, locked }) {
       })}
 
       {question.options && (
-        <div className="grid gap-2">
-          {choosing && <p className="text-[13px] text-amber-100">The file does not mark the correct answer. Choose it.</p>}
+        <div className={cn("grid gap-2", question.options.some((option) => option.diagrams.length) && "sm:grid-cols-2")}>
+          {choosing && <p className="col-span-full text-[13px] text-amber-100">The file does not mark the correct answer. Choose it.</p>}
           {question.options.map((option) => {
             const correct = choosing ? decisions.correct_option === option.letter : question.correct_options.includes(option.letter)
             return (
-              <button
-                aria-pressed={correct}
+              <div
                 className={cn(
-                  "flex min-w-0 items-start gap-3 rounded-[8px] border px-3 py-3 text-left",
+                  "flex min-w-0 items-start gap-3 rounded-[8px] border px-3 py-3",
+                  choosing && !locked && "cursor-pointer",
                   correct ? "border-emerald-400/35 bg-emerald-500/10" : "border-[#3c2c24] bg-[#171410]"
                 )}
-                disabled={!choosing}
                 key={option.letter}
-                type="button"
-                onClick={() => onDecide({ correct_option: option.letter })}
+                onClick={(event) => {
+                  // Anywhere on the option chooses it, except its own alt text and source.
+                  if (choosing && !locked && !event.target.closest("label, details")) onDecide({ correct_option: option.letter })
+                }}
               >
-                <span className="pt-0.5 text-[14px] font-semibold text-[#8f8982]">{option.letter}</span>
-                <span className="min-w-0 flex-1"><LatexSegmentPreview className="text-[16px]" value={option.text} /></span>
-              </button>
+                <button
+                  aria-label={`Option ${option.letter} is correct`}
+                  aria-pressed={correct}
+                  className={cn(
+                    "size-8 shrink-0 rounded-full border text-[14px] font-semibold",
+                    correct ? "border-emerald-300/60 text-emerald-200" : "border-[#3c322b] text-[#8f8982]"
+                  )}
+                  disabled={!choosing}
+                  type="button"
+                >
+                  {option.letter}
+                </button>
+                <div className="min-w-0 flex-1"><Content content={option} where={`option ${option.letter}`} {...shared} /></div>
+              </div>
             )
           })}
         </div>
@@ -258,7 +270,7 @@ export const ImportQuestion = memo(function ImportQuestion({ question, batchId, 
   const [open, setOpen] = useState(state === "needs_decision")
   const [label, tone] = STATE[state]
   const first = question.stem.text || question.parts[0]?.text || question.parts[0]?.subparts[0]?.text || "Diagram only"
-  const diagrams = [question.stem, ...question.parts.flatMap((part) => [part, ...part.subparts]), ...question.fragments]
+  const diagrams = [question.stem, ...question.parts.flatMap((part) => [part, ...part.subparts]), ...question.fragments, ...(question.options || [])]
     .reduce((sum, content) => sum + content.diagrams.length, 0)
   const subparts = question.parts.reduce((sum, part) => sum + part.subparts.length, 0)
   const facts = [

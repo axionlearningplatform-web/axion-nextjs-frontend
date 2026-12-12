@@ -5,7 +5,7 @@ import katex from "katex"
 
 import { KATEX_RENDER_OPTIONS } from "../questionFieldLatex.js"
 import { parseLatexPreviewSegments } from "../latexSegmentParser.js"
-import { BOOKLET_MACROS, formatQuestionText, partLabel, partVisuals, splitMath } from "../questionText.js"
+import { BOOKLET_MACROS, formatQuestionText, optionHasContent, optionsGridClass, partLabel, partVisuals, splitMath } from "../questionText.js"
 
 test("part labels", () => {
   assert.equal(partLabel("a"), "(a)")
@@ -15,6 +15,16 @@ test("part labels", () => {
     lead: [{ id: 1, placement: "lead" }],
     own: [{ id: 2 }],
   })
+})
+
+test("a multiple choice option is text, a diagram, or both", () => {
+  assert.equal(optionHasContent({ text: " " }), false)
+  assert.equal(optionHasContent({ text: "", tikz_visuals: [{ code: " ", svg: "" }] }), false)
+  assert.equal(optionHasContent({ text: "$1$" }), true)
+  assert.equal(optionHasContent({ text: "", tikz_visuals: [{ code: "\\draw;" }] }), true)
+  assert.equal(optionHasContent({ tikz_visuals: [{ kind: "svg", svg: "<svg/>" }] }), true)
+  assert.equal(optionsGridClass([{ text: "a" }, { text: "b", tikz_visuals: [] }]), "")
+  assert.equal(optionsGridClass([{ text: "a" }, { tikz_visuals: [{ svg: "<svg/>" }] }]), "sm:grid-cols-2")
 })
 
 test("maths is never touched", () => {
