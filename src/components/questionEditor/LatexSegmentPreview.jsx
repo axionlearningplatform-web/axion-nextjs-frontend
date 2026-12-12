@@ -9,6 +9,7 @@ import { parseLatexPreviewSegments } from "@/lib/latexSegmentParser"
 
 function escapeTextHtml(t) {
   return String(t ?? "")
+    .replace(/\\([$%&#_{}])/g, "$1")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")

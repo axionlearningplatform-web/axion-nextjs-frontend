@@ -12,6 +12,7 @@
 import { useMemo, useState } from "react"
 import { Check, ChevronRight, Plus, Search, Sparkles, X } from "lucide-react"
 
+import { partLabel } from "@/lib/questionText"
 import { cn } from "@/lib/utils"
 
 const Q = "q" // the whole question (question-level tags)
@@ -147,7 +148,7 @@ export function TaggingWorkspace({
   const [search, setSearch] = useState("")
   const [skillSearch, setSkillSearch] = useState("")
   const partLabels = parts.map((part, index) => part.label || String.fromCharCode(97 + index))
-  const targets = [{ value: Q, label: "Whole question" }, ...partLabels.map((label) => ({ value: label, label: `Part (${label})` }))]
+  const targets = [{ value: Q, label: "Whole question" }, ...partLabels.map((label) => ({ value: label, label: `Part ${partLabel(label)}` }))]
   const [target, setTarget] = useState(Q)
   const activeTarget = targets.some((item) => item.value === target) ? target : Q
 

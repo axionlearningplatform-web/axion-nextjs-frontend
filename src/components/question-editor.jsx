@@ -11,6 +11,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 
+import { uniqueSvgIds } from "@/lib/svgIds"
 import { cn, createId } from "@/lib/utils"
 import fetcher from "@/lib/fetcher"
 import { subjectIsMathematics } from "@/lib/subjectMath"
@@ -803,7 +804,7 @@ function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = n
               <div
                 className="flex justify-center rounded-2xl border border-[#3b2a22]/55 bg-[#16130f] p-3 [&_svg]:h-auto [&_svg]:max-h-[260px] [&_svg]:max-w-full"
                 aria-label="Rendered diagram"
-                dangerouslySetInnerHTML={{ __html: visual.svg }}
+                dangerouslySetInnerHTML={{ __html: uniqueSvgIds(visual.svg) }}
               />
             ) : null}
             {!isSvgVisual(visual) && (
@@ -1310,7 +1311,6 @@ export function QuestionEditor({
   onClearErrors,
   hidePreview = false,
   onDraftChange = null,
-  onBranchPart = null,
 }) {
   const [subject, setSubject] = useState("")
   const [subjectId, setSubjectId] = useState("")
@@ -1421,6 +1421,7 @@ export function QuestionEditor({
       (initialData.question_type === "mcq" ? [] : initialData.parts || []).map((part, index) => ({
         id: part.id || createId(),
         label: part.label || String.fromCharCode(97 + index),
+        lead_text: part.lead_text || "",
         text: part.text || "",
         marks: Number(part.marks || 1),
         sample_solution: part.sample_solution || "",
@@ -1559,6 +1560,7 @@ export function QuestionEditor({
       hints: [],
       parts: isMcq ? [] : parts.map((part) => ({
         label: part.label,
+        lead_text: part.lead_text || "",
         text: part.text,
         marks: Number(part.marks) || criteriaRowCount(part.marks, part.marking_criteria),
         sample_solution: includeSolutionPathways
@@ -1619,7 +1621,7 @@ export function QuestionEditor({
     if (!subjectId && !subject.trim()) return "Subject is required."
     if (!isMcq && (!Number(marks) || Number(marks) < 1)) return "Marks are required."
     if (!importSource.trim()) return "Source is required."
-    if (!questionText.trim()) return "Question text is required."
+    if (!questionText.trim() && (isMcq || !parts.length)) return "Question text is required."
     if (showTagging && !selectedTaxonomyCoversLayers(tagIds, tags, [1, 2])) {
       return "Select at least one Layer 1 topic and Layer 2 subtopic."
     }
@@ -1949,7 +1951,7 @@ export function QuestionEditor({
                       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 transition-colors hover:bg-[#181410] [&::-webkit-details-marker]:hidden">
                         <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
                           <Input
-                            className="h-8 w-11 shrink-0 rounded-[4px] border-[#3b2a22]/55 bg-white/[0.035] text-center text-sm text-[#e5e2e1]"
+                            className="h-8 w-14 shrink-0 rounded-[4px] border-[#3b2a22]/55 bg-white/[0.035] px-1 text-center text-sm text-[#e5e2e1]"
                             value={part.label}
                             onClick={(event) => event.stopPropagation()}
                             onChange={(event) => {
@@ -2021,20 +2023,25 @@ export function QuestionEditor({
                       </summary>
 
                       <div className="grid gap-4 border-t border-[#3b2a22]/55 p-4">
+                        {Boolean(part.lead_text || part.label?.endsWith("(i)")) && (
+                          <Field>
+                            <FieldLabel className="mb-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">
+                              Text Above This Part
+                            </FieldLabel>
+                            <RichTextArea
+                              className="min-h-[80px] px-4 py-3 text-[15px] leading-relaxed text-[#e0d8d0]"
+                              value={part.lead_text || ""}
+                              onValueChange={(value) => {
+                                const next = [...parts]
+                                next[index] = { ...part, lead_text: value }
+                                setParts(next)
+                              }}
+                            />
+                          </Field>
+                        )}
                         <Field>
                           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                             <FieldLabel className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">Question Text</FieldLabel>
-                            {onBranchPart && (
-                              <Button
-                                className="rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-xs text-[#dac1b7] hover:bg-[#211913]"
-                                size="sm"
-                                type="button"
-                                variant="outline"
-                                onClick={() => onBranchPart(part, index)}
-                              >
-                                Branch to Question
-                              </Button>
-                            )}
                           </div>
                           <RichTextArea
                             className="min-h-[110px] px-4 py-3 text-[15px] leading-relaxed text-[#e0d8d0]"

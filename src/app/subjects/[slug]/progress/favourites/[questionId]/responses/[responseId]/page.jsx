@@ -9,11 +9,13 @@ import rehypeKatex from "rehype-katex"
 
 import HandwritingCanvasViewer from "@/components/answering/HandwritingCanvasViewer"
 import fetcher from "@/lib/fetcher"
+import { partLabel, partVisuals } from "@/lib/questionText"
 import { cn } from "@/lib/utils"
 import {
   Attachment,
   DiagramSvg,
   MarkdownMath,
+  PartLead,
   MarkingCriteriaSummary,
   SampleAnswers,
 } from "../../../../../practice/page"
@@ -169,7 +171,7 @@ function MarkingResultDetails({ result }) {
               {showPartHeader && (
                 <div className="flex items-center justify-between gap-3 border-b border-white/[0.05] pb-2">
                   <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8f8378]">
-                    Part {part.label}
+                    Part {partLabel(part.label)}
                   </p>
                   <p className="text-[12px] text-[#dba476]">
                     {part.marks_awarded}/{part.marks_possible}
@@ -372,11 +374,12 @@ function QuestionDisplay({ question, response }) {
           {!isMcq && (
             <div className="mt-10 grid gap-7">
               {(question.parts || []).map((part, index) => (
-                <section key={part.label || index} className="grid gap-4 md:grid-cols-[34px_1fr]">
+                <section key={part.label || index} className="grid gap-4 md:grid-cols-[minmax(34px,auto)_1fr]">
                   <span className="font-serif text-[18px] text-[#8f8982]">
-                    ({part.label || String.fromCharCode(97 + index)})
+                    {partLabel(part.label, index)}
                   </span>
                   <div>
+                    <PartLead part={part} />
                     <MarkdownMath className="font-serif text-[18px] leading-[1.7] md:text-[19px]">
                       {part.text}
                     </MarkdownMath>
@@ -384,7 +387,7 @@ function QuestionDisplay({ question, response }) {
                     {(part.attachments || []).map((attachment) => (
                       <Attachment key={attachment.id || attachment.name} attachment={attachment} />
                     ))}
-                    {(part.tikz_visuals || []).map((visual, visualIndex) => (
+                    {partVisuals(part).own.map((visual, visualIndex) => (
                       <DiagramSvg svg={visual.svg} key={visual.id || visualIndex} />
                     ))}
                   </div>

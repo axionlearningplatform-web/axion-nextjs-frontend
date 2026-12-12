@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:diagram": "node --experimental-detect-module --test src/services/ai/svgScene/tests/"
+    "test:diagram": "node --experimental-detect-module --test src/services/ai/svgScene/tests/",
+    "test:text": "node --experimental-detect-module --test src/lib/tests/"
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",

@@ -9,7 +9,7 @@ import {
   preprocessBookletStructures,
   renderableMarkdown,
   splitByBalancedDoubleDollar,
-} from "./questionFieldLatex"
+} from "./questionFieldLatex.js"
 
 /** Longer names first so \begin{align*} wins over \begin{align} substring issues. */
 const BLOCK_ENVS = [
@@ -86,8 +86,13 @@ function parseInlinePieces(s) {
     let i = 0
     let advanced = false
     while (i < piece.length) {
+      if (piece[i] === "\\" && /[$%&#_{}]/.test(piece[i + 1] || "")) {
+        i += 2 // an escaped character, e.g. \$ or \%
+        continue
+      }
       if (piece[i] === "$" && piece[i + 1] !== "$") {
-        const j = piece.indexOf("$", i + 1)
+        let j = piece.indexOf("$", i + 1)
+        while (j !== -1 && piece[j - 1] === "\\" && piece[j - 2] !== "\\") j = piece.indexOf("$", j + 1)
         if (j !== -1) {
           if (i > 0) segs.push({ type: "text", value: piece.slice(0, i) })
           segs.push({ type: "inline", value: piece.slice(i + 1, j) })

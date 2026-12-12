@@ -31,6 +31,8 @@ import { useAuth } from "@/components/authProvider"
 import SaveQuestionModal from "@/components/favourites/SaveQuestionModal"
 import fetcher from "@/lib/fetcher"
 import { cn, createId as createUploadId } from "@/lib/utils"
+import { BOOKLET_MACROS, formatQuestionText, partLabel, partVisuals } from "@/lib/questionText"
+import { uniqueSvgIds } from "@/lib/svgIds"
 import { subjectIsMathematics } from "@/lib/subjectMath"
 import { exportStrokeDataForStorage } from "@/services/handwriting/answer_export"
 import { pagesToPdf } from "@/services/scanner/imageIO"
@@ -377,13 +379,13 @@ function latexFirstPrepare(value) {
 }
 
 export function MarkdownMath({ children, className }) {
-  const markdown = prepareMarkdown(latexFirstPrepare(children))
+  const markdown = prepareMarkdown(latexFirstPrepare(formatQuestionText(children, { markdown: true })))
 
   return (
     <div className={cn("axion-question-math prose prose-invert max-w-none text-[#eee9e4]", className)}>
       <ReactMarkdown
         remarkPlugins={[remarkMath]}
-        rehypePlugins={[rehypeKatex]}
+        rehypePlugins={[[rehypeKatex, { macros: BOOKLET_MACROS, strict: "ignore" }]]}
         components={{
           p: ({ children: nodeChildren }) => (
             <p className="my-4 first:mt-0 last:mb-0">{nodeChildren}</p>
@@ -910,7 +912,7 @@ export function DiagramSvg({ svg }) {
     <figure className="mx-auto my-8 flex w-full max-w-3xl justify-center overflow-x-auto">
       <div
         className="flex w-full min-w-0 justify-center text-center [&_svg]:!mx-auto [&_svg]:!block [&_svg]:h-auto [&_svg]:max-h-[420px] [&_svg]:max-w-full [&_svg]:shrink-0"
-        dangerouslySetInnerHTML={{ __html: svg }}
+        dangerouslySetInnerHTML={{ __html: uniqueSvgIds(svg) }}
       />
     </figure>
   )
@@ -931,6 +933,22 @@ function solutionForMatch(solutions = [], matchedName = "") {
   return preferredSolution(solutions)
 }
 
+/** Text of (a) itself when (a) is split into (i), (ii), ...: shown above its first subpart. */
+export function PartLead({ part }) {
+  const diagrams = partVisuals(part).lead
+  if (!part.lead_text && !diagrams.length) return null
+  return (
+    <div className="mb-5">
+      {part.lead_text && (
+        <MarkdownMath className="font-serif text-[18px] leading-[1.7] md:text-[19px]">{part.lead_text}</MarkdownMath>
+      )}
+      {diagrams.map((visual, index) => (
+        <DiagramSvg svg={visual.svg} key={visual.id || index} />
+      ))}
+    </div>
+  )
+}
+
 function sampleAnswersForQuestion(question, markingResult = null) {
   const partAnswers = (question?.parts || [])
     .map((part, index) => {
@@ -941,8 +959,8 @@ function sampleAnswersForQuestion(question, markingResult = null) {
       return {
         content: String(solution?.sample_solution || part.sample_solution || "").trim(),
         label: solution?.name
-          ? `Part ${part.label || String.fromCharCode(97 + index)} — ${solution.name}`
-          : `Part ${part.label || String.fromCharCode(97 + index)}`,
+          ? `Part ${partLabel(part.label, index)} — ${solution.name}`
+          : `Part ${partLabel(part.label, index)}`,
       }
     })
     .filter((item) => item.content)
@@ -989,7 +1007,7 @@ export function MarkingCriteriaSummary({ question }) {
 
   const partRows = (question?.parts || [])
     .map((part, index) => ({
-      label: `Part ${part.label || String.fromCharCode(97 + index)}`,
+      label: `Part ${partLabel(part.label, index)}`,
       rows: part.marking_criteria || [],
     }))
     .filter((item) => item.rows.some((row) => String(row.text || "").trim()))
@@ -1877,7 +1895,7 @@ function AnswerArea({
                         {showPartHeader && (
                           <div className="flex items-center justify-between gap-3 border-b border-white/[0.05] pb-2">
                             <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#8f8378]">
-                              Part {part.label}
+                              Part {partLabel(part.label)}
                             </p>
                             <p className="text-[12px] text-[#dba476]">
                               {part.marks_awarded}/{part.marks_possible}
@@ -2315,12 +2333,13 @@ function QuestionView({
               {(question.parts || []).map((part, index) => (
                 <section
                   key={part.label || index}
-                  className="grid gap-4 md:grid-cols-[34px_1fr]"
+                  className="grid gap-4 md:grid-cols-[minmax(34px,auto)_1fr]"
                 >
                   <span className="font-serif text-[18px] text-[#8f8982]">
-                    ({part.label || String.fromCharCode(97 + index)})
+                    {partLabel(part.label, index)}
                   </span>
                   <div>
+                    <PartLead part={part} />
                     <MarkdownMath className="font-serif text-[18px] leading-[1.7] md:text-[19px]">
                       {part.text}
                     </MarkdownMath>
@@ -2328,7 +2347,7 @@ function QuestionView({
                     {(part.attachments || []).map((attachment) => (
                       <Attachment key={attachment.id || attachment.name} attachment={attachment} />
                     ))}
-                    {(part.tikz_visuals || []).map((visual, visualIndex) => (
+                    {partVisuals(part).own.map((visual, visualIndex) => (
                       <DiagramSvg svg={visual.svg} key={visual.id || visualIndex} />
                     ))}
                   </div>

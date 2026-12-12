@@ -7,6 +7,8 @@ import {
   Card,
   CardContent,
 } from "@/components/ui/card"
+import { partLabel, partVisuals } from "@/lib/questionText"
+import { uniqueSvgIds } from "@/lib/svgIds"
 import { cn } from "@/lib/utils"
 import { LatexSegmentPreview } from "@/components/questionEditor/LatexSegmentPreview"
 
@@ -41,7 +43,7 @@ function DiagramSvg({ svg }) {
     <figure className="mx-auto my-6 flex w-full max-w-full justify-center overflow-x-auto">
       <div
         className="flex w-full min-w-0 justify-center text-center [&_svg]:!mx-auto [&_svg]:!block [&_svg]:h-auto [&_svg]:max-h-[320px] [&_svg]:max-w-full [&_svg]:shrink-0"
-        dangerouslySetInnerHTML={{ __html: svg }}
+        dangerouslySetInnerHTML={{ __html: uniqueSvgIds(svg) }}
       />
     </figure>
   )
@@ -79,7 +81,8 @@ function tikzSource(code) {
   return `\\begin{tikzpicture}\n${source}\n\\end{tikzpicture}`
 }
 
-function TikzInlinePreview({ code }) {
+/** `server`: skip the in-browser renderer and show exactly what the server will save. */
+export function TikzInlinePreview({ code, server = false }) {
   const debouncedCode = useDebouncedValue(code, 650)
   const browserCode = useMemo(() => tikzSource(debouncedCode), [debouncedCode])
   const [renderStatus, setRenderStatus] = useState({ code: "", failed: false })
@@ -91,7 +94,7 @@ function TikzInlinePreview({ code }) {
     generatedTex: "",
     compilerOutput: "",
   })
-  const renderFailed = renderStatus.code === browserCode && renderStatus.failed
+  const renderFailed = server || (renderStatus.code === browserCode && renderStatus.failed)
   const browserSucceeded = Boolean(browserCode) &&
     renderStatus.code === browserCode &&
     !renderStatus.failed
@@ -128,13 +131,14 @@ function TikzInlinePreview({ code }) {
 
   useEffect(() => {
     function onMessage(event) {
-      if (event.data?.type !== "axion-tikz-render") return
-      setRenderStatus({ code: event.data.code || "", failed: !event.data.ok })
+      // Every diagram on the page posts here: only react to this one's.
+      if (event.data?.type !== "axion-tikz-render" || event.data.code !== browserCode) return
+      setRenderStatus({ code: browserCode, failed: !event.data.ok })
     }
 
     window.addEventListener("message", onMessage)
     return () => window.removeEventListener("message", onMessage)
-  }, [])
+  }, [browserCode])
 
   useEffect(() => {
     if (!renderFailed || !debouncedCode?.trim()) return
@@ -208,7 +212,7 @@ function TikzInlinePreview({ code }) {
         <div className="my-6 rounded-[8px] border border-amber-400/20 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">
           <p className="font-semibold">TikZ could not render.</p>
           <p className="mt-1 text-amber-100/75">
-            Browser preview failed, and backend compilation returned an error.
+            {server ? "The TikZ has an error." : "Browser preview failed, and backend compilation returned an error."}
           </p>
           <pre className="mt-3 max-h-40 overflow-auto whitespace-pre-wrap rounded-md bg-black/20 p-3 text-[11px] text-amber-50/80">
             {backendPreview.error}
@@ -245,7 +249,7 @@ function TikzInlinePreview({ code }) {
           {renderFailed ? "Compiling TikZ preview..." : "Preparing TikZ preview..."}
         </TikzPreviewStatus>
       )}
-      <iframe
+      {!server && <iframe
         className={cn(
           "mx-auto h-[300px] w-full bg-transparent",
           !browserSucceeded && "pointer-events-none absolute inset-0 h-px w-px opacity-0"
@@ -253,9 +257,19 @@ function TikzInlinePreview({ code }) {
         sandbox="allow-scripts"
         srcDoc={srcDoc}
         title="TikZ inline preview"
-      />
+      />}
     </figure>
   )
+}
+
+function Visuals({ visuals }) {
+  return (visuals || []).map((visual, index) => (
+    visual.svg ? (
+      <DiagramSvg svg={visual.svg} key={visual.id || index} />
+    ) : visual.kind === "svg" ? null : (
+      <TikzInlinePreview code={visual.code} key={visual.id || index} />
+    )
+  ))
 }
 
 function MarkdownBlock({ children }) {
@@ -371,7 +385,7 @@ function PreviewPanelBase({
                   </span>
                 )}
               </div>
-            ) : (
+            ) : !hasParts && (
               <p className="font-serif text-[17px] italic text-[#5f554d]">
                 Your question will appear here.
               </p>
@@ -383,13 +397,7 @@ function PreviewPanelBase({
 
             <DiagramSvg svg={diagramSvg} />
             {!diagramSvg && <TikzInlinePreview code={tikzCode} />}
-            {(stemVisuals || []).map((visual, index) => (
-              visual.svg ? (
-                <DiagramSvg svg={visual.svg} key={visual.id || index} />
-              ) : visual.kind === "svg" ? null : (
-                <TikzInlinePreview code={visual.code} key={visual.id || index} />
-              )
-            ))}
+            <Visuals visuals={stemVisuals} />
 
             {isMcq && (
               <div className="mt-7 grid gap-2">
@@ -427,13 +435,15 @@ function PreviewPanelBase({
               <div className="mt-8 grid gap-6">
                 {visibleParts.map((part, index) => (
                   <section
-                    className="grid gap-3 md:grid-cols-[30px_1fr]"
+                    className="grid gap-3 md:grid-cols-[minmax(30px,auto)_1fr]"
                     key={part.id || part.label || index}
                   >
                     <span className="font-serif text-[16px] text-[#8f8982]">
-                      ({part.label || String.fromCharCode(97 + index)})
+                      {partLabel(part.label, index)}
                     </span>
                     <div>
+                      {part.lead_text && <div className="mb-4"><MarkdownBlock>{part.lead_text}</MarkdownBlock></div>}
+                      <Visuals visuals={partVisuals(part).lead} />
                       <MarkdownBlock>{part.text}</MarkdownBlock>
                       <p className="mt-1.5 text-[13px] tracking-[0.04em] text-[#5f554d]">
                         {part.marks || 1} marks
@@ -444,13 +454,7 @@ function PreviewPanelBase({
                           key={attachment.id || attachment.name}
                         />
                       ))}
-                      {(part.tikz_visuals || []).map((visual, visualIndex) => (
-                        visual.svg ? (
-                          <DiagramSvg svg={visual.svg} key={visual.id || visualIndex} />
-                        ) : visual.kind === "svg" ? null : (
-                          <TikzInlinePreview code={visual.code} key={visual.id || visualIndex} />
-                        )
-                      ))}
+                      <Visuals visuals={partVisuals(part).own} />
                     </div>
                   </section>
                 ))}

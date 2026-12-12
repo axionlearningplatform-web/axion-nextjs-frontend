@@ -8,11 +8,13 @@ import { ArrowLeft, Keyboard, Loader2, Pencil, RotateCcw, Sigma } from "lucide-r
 import HandwritingCanvas from "@/components/answering/HandwritingCanvas"
 import SaveQuestionModal from "@/components/favourites/SaveQuestionModal"
 import fetcher from "@/lib/fetcher"
+import { partLabel, partVisuals } from "@/lib/questionText"
 import { cn } from "@/lib/utils"
 import {
   Attachment,
   DiagramSvg,
   MarkdownMath,
+  PartLead,
   MarkingCriteriaSummary,
   SampleAnswers,
 } from "../../../practice/page"
@@ -305,12 +307,13 @@ export default function FavouriteQuestionPage() {
                 {(question.parts || []).map((part, index) => (
                   <section
                     key={part.label || index}
-                    className="grid gap-4 md:grid-cols-[34px_1fr]"
+                    className="grid gap-4 md:grid-cols-[minmax(34px,auto)_1fr]"
                   >
                     <span className="font-serif text-[18px] text-[#8f8982]">
-                      ({part.label || String.fromCharCode(97 + index)})
+                      {partLabel(part.label, index)}
                     </span>
                     <div>
+                      <PartLead part={part} />
                       <MarkdownMath className="font-serif text-[18px] leading-[1.7] md:text-[19px]">
                         {part.text}
                       </MarkdownMath>
@@ -318,7 +321,7 @@ export default function FavouriteQuestionPage() {
                       {(part.attachments || []).map((attachment) => (
                         <Attachment key={attachment.id || attachment.name} attachment={attachment} />
                       ))}
-                      {(part.tikz_visuals || []).map((visual, visualIndex) => (
+                      {partVisuals(part).own.map((visual, visualIndex) => (
                         <DiagramSvg svg={visual.svg} key={visual.id || visualIndex} />
                       ))}
                     </div>

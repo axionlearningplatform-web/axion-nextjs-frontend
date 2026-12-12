@@ -8,12 +8,15 @@
  * \qpart, etc.), fixes environment matching for nested align, and enables richer KaTeX.
  */
 
+import { BOOKLET_MACROS, formatQuestionText } from "./questionText.js"
+
 export const KATEX_RENDER_OPTIONS = {
   throwOnError: false,
   strict: "ignore",
   trust: true,
   errorColor: "#7d7068",
   macros: {
+    ...BOOKLET_MACROS,
     "\\say": "\\text{#1}",
     "\\qsubpart": "\\text{[subpart]}",
     "\\qpart": "\\text{[part]}",
@@ -257,7 +260,7 @@ export function preprocessBookletStructures(s) {
   t = stripQCommand(t, "qpart")
   t = t.replace(/\\setfontsize\{[^}]*\}/g, "")
   t = t.replace(/\\textwidth\b/g, "\\linewidth")
-  return t
+  return formatQuestionText(t)
 }
 
 /**
