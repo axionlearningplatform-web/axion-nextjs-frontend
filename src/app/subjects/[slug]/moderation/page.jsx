@@ -16,12 +16,15 @@ import {
 import useSWR from "swr"
 
 import { PreviewPanel } from "@/components/questionEditor/previewPanel"
+import { AnswerPreview } from "@/components/WorkedSolution"
 import { QuestionEditor } from "@/components/question-editor"
 import { useAuth } from "@/components/authProvider"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import fetcher from "@/lib/fetcher"
+import { errorLines } from "@/lib/formErrors"
+import { answersMissing } from "@/lib/solutions"
 import { cn } from "@/lib/utils"
 
 const QUESTIONS_API_URL = "/api/questions/"
@@ -62,9 +65,7 @@ const AI_TAGGING_LABEL = {
 }
 
 function flattenSaveErrors(data) {
-  if (!data || typeof data !== "object") return "Could not save."
-  if (data.detail) return String(data.detail)
-  return "Could not save — check required fields and taxonomy tags."
+  return errorLines(data).join(" ") || "Could not save. Check the required fields and tags."
 }
 
 function hasLayer3Tag(tagIds = [], tags = []) {
@@ -73,7 +74,9 @@ function hasLayer3Tag(tagIds = [], tags = []) {
 }
 
 function publishReadinessMessage(draft, tags) {
-  if (!draft || draft.question_type === "mcq") return ""
+  if (!draft) return ""
+  const missing = answersMissing(draft)
+  if (missing || draft.question_type === "mcq") return missing
   const parts = draft.parts || []
   if (parts.length) {
     const missing = parts.find((part) => !hasLayer3Tag(part.tag_ids || [], tags))
@@ -570,6 +573,14 @@ export default function SubjectModerationPage() {
 
               {/* Only once the active question's own data has loaded: never edit/publish it with the
                   previous question's content while switching. */}
+              {editorData && editorData.id === activeId && editorData.incomplete?.length > 0 && (
+                <div className="rounded-[8px] border border-amber-400/30 bg-amber-400/[0.06] px-5 py-3 text-[13px] text-amber-100">
+                  <p className="font-semibold">This question cannot be published yet.</p>
+                  <ul className="mt-1 list-inside list-disc">
+                    {editorData.incomplete.map((message) => <li key={message}>{message}</li>)}
+                  </ul>
+                </div>
+              )}
               {editorData && editorData.id === activeId && (
                 <QuestionEditor
                   key={activeId}
@@ -592,7 +603,7 @@ export default function SubjectModerationPage() {
               )}
             </section>
 
-            <section className="min-w-0 self-start">
+            <section className="grid min-w-0 gap-6 self-start">
               <PreviewPanel
                 subject={draft?.subject || lockedSubject.name}
                 marks={draft?.marks || editorData?.marks || 1}
@@ -626,6 +637,7 @@ export default function SubjectModerationPage() {
                   </Button>
                 }
               />
+              <AnswerPreview getQuestion={() => draft || (editorData?.id === activeId ? editorData : null)} key={activeId} />
             </section>
           </div>
         )}

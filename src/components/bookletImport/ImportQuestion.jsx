@@ -2,20 +2,34 @@
 
 import { memo, useState } from "react"
 import Link from "next/link"
-import { ChevronDown, Loader2 } from "lucide-react"
+import { ChevronDown, Loader2, Pencil, RotateCcw, Scissors } from "lucide-react"
 
+import { EditQuestion } from "@/components/bookletImport/EditQuestion"
+import { SolutionPanel } from "@/components/bookletImport/SolutionPanel"
 import { LatexSegmentPreview } from "@/components/questionEditor/LatexSegmentPreview"
 import { TikzInlinePreview } from "@/components/questionEditor/previewPanel"
 import { Input } from "@/components/ui/input"
-import { EMPTY_DECISIONS, isSettled, lineRange, openNeeds, plural, questionState, totalMarks } from "@/lib/bookletImport"
+import { answerLabel, answerState, EMPTY_DECISIONS, isPending, isSettled, lineRange, openPoints, plural, questionState, totalMarks } from "@/lib/bookletImport"
+import { settle, splitAll } from "@/lib/importEdit"
 import { cn } from "@/lib/utils"
 
 const STATE = {
-  ready: ["Ready", "text-emerald-200/80"],
   needs_decision: ["Needs a decision", "text-amber-200"],
   blocked: ["Cannot import", "text-red-200"],
   imported: ["In Axion", "text-[#8f8378]"],
 }
+
+const ANSWER_TONE = {
+  missing: "text-[#b5a89d]",
+  running: "text-sky-200",
+  ready: "text-emerald-200/80",
+  needs_review: "text-amber-200",
+  mismatch: "text-amber-200",
+  outdated: "text-amber-200",
+  failed: "text-red-200",
+}
+
+const TOOL = "inline-flex h-9 items-center gap-1.5 rounded-[6px] border border-[#5a3d2e]/70 px-3 text-[13px] text-[#cfc4b9] transition-colors hover:border-[#dba476]/70 hover:text-[#f0ebe4]"
 
 function Marks({ marks, need, decisions, onDecide }) {
   if (!need) return marks ? <span className="shrink-0 text-[12px] text-[#8f8378]">{plural(marks, "mark")}</span> : null
@@ -46,7 +60,7 @@ function Content({ content, title, where = "", decisions, onDecide }) {
             Alt description
             <Input
               className="mt-1 h-9 rounded-[4px] border-[#3b2a22]/55 bg-white/[0.035] text-[13px] text-[#e5e2e1]"
-              placeholder={`Diagram for ${title}${where ? ` ${where}` : ""}`}
+              placeholder={diagram.alt || `Diagram for ${title}${where ? ` ${where}` : ""}`}
               value={decisions.alts?.[diagram.id] ?? ""}
               onChange={(event) => onDecide({ alts: { ...decisions.alts, [diagram.id]: event.target.value } })}
             />
@@ -140,7 +154,7 @@ function Fragment({ fragment, question, batchId, decisions, onDecide }) {
   )
 }
 
-function Details({ question, batchId, decisions, onDecide, locked }) {
+function Details({ question, batchId, decisions, job, onDecide, locked }) {
   const needs = question.needs || []
   const marksNeed = (key) => needs.find((need) => need.kind === "marks" && need.key === key)
   const shared = { decisions, onDecide, title: question.title }
@@ -151,10 +165,13 @@ function Details({ question, batchId, decisions, onDecide, locked }) {
     ))
   const notes = needs.filter((need) => need.kind === "blocked" || need.kind === "check")
   const warnings = question.warnings.filter((warning) => warning.severity === "warning")
-  const choosing = needs.some((need) => need.kind === "correct_option")
+  const unmarked = needs.some((need) => need.kind === "correct_option")
+  // Once the answer is written, it says which option is correct; change it there.
+  const answered = job?.correct_option || ""
+  const choosing = unmarked && !answered
 
   return (
-    <fieldset className="grid min-w-0 gap-5 border-t border-[#3b2a22]/55 px-4 py-5 sm:px-6" disabled={locked}>
+    <fieldset className="grid min-w-0 gap-5 px-4 py-5 sm:px-6" disabled={locked}>
       {notes.map((need) => (
         <div
           className={cn(
@@ -222,9 +239,10 @@ function Details({ question, batchId, decisions, onDecide, locked }) {
 
       {question.options && (
         <div className={cn("grid gap-2", question.options.some((option) => option.diagrams.length) && "sm:grid-cols-2")}>
-          {choosing && <p className="col-span-full text-[13px] text-amber-100">The file does not mark the correct answer. Choose it.</p>}
+          {choosing && <p className="col-span-full text-[13px] text-amber-100">The file does not mark the correct answer. The AI works it out, or choose it yourself.</p>}
+          {unmarked && answered && <p className="col-span-full text-[13px] text-[#b5a89d]">The file does not mark the correct answer. Option {answered} comes from the answer below.</p>}
           {question.options.map((option) => {
-            const correct = choosing ? decisions.correct_option === option.letter : question.correct_options.includes(option.letter)
+            const correct = choosing ? decisions.correct_option === option.letter : (unmarked ? [answered] : question.correct_options).includes(option.letter)
             return (
               <div
                 className={cn(
@@ -265,11 +283,15 @@ function Details({ question, batchId, decisions, onDecide, locked }) {
   )
 }
 
-export const ImportQuestion = memo(function ImportQuestion({ question, batchId, slug, decisions = EMPTY_DECISIONS, entryId, picked, result, locked, onPick, onDecide }) {
+export const ImportQuestion = memo(function ImportQuestion({ question, batchId, slug, decisions = EMPTY_DECISIONS, entryId, picked, result, locked, job, editing, fresh, targets, next, onPick, onDecide, onAnswered, onEdit, onArrange, onRestore, saved }) {
   const state = questionState(question, decisions, entryId)
-  const [open, setOpen] = useState(state === "needs_decision")
-  const [label, tone] = STATE[state]
-  const first = question.stem.text || question.parts[0]?.text || question.parts[0]?.subparts[0]?.text || "Diagram only"
+  const [open, setOpen] = useState(state === "needs_decision" || fresh)
+  const answer = answerState(decisions, job)
+  const running = state === "ready" && answer === "running"
+  const [label, tone] = state === "ready" ? [answerLabel(question, answer), ANSWER_TONE[answer]] : STATE[state]
+  // The pieces of one question start alike, so show where they differ.
+  const piece = question.edited && !question.parts.length && String(question.number).includes(".")
+  const first = (piece && question.stem.text.split(/\n{2,}/).pop()) || question.stem.text || question.parts[0]?.text || question.parts[0]?.subparts[0]?.text || "Diagram only"
   const diagrams = [question.stem, ...question.parts.flatMap((part) => [part, ...part.subparts]), ...question.fragments, ...(question.options || [])]
     .reduce((sum, content) => sum + content.diagrams.length, 0)
   const subparts = question.parts.reduce((sum, part) => sum + part.subparts.length, 0)
@@ -279,30 +301,31 @@ export const ImportQuestion = memo(function ImportQuestion({ question, batchId, 
     diagrams ? plural(diagrams, "diagram") : null,
     plural(totalMarks(question, decisions), "mark"),
   ].filter(Boolean)
-  const left = openNeeds(question, decisions).length
+  const left = openPoints(question, decisions).length
 
   return (
     <article className="overflow-hidden rounded-[8px] border border-[#3b2a22]/55 bg-[#181410]">
       <div className="flex items-center gap-1 pl-2 pr-1">
         <label className="flex size-11 shrink-0 cursor-pointer items-center justify-center">
-          <span className="sr-only">Include {question.title}</span>
+          <span className="sr-only">Include {question.title}{running && `. ${question.type === "mcq" ? "AI explanation" : "AI solutions + marking"} in progress`}</span>
           <input
             checked={picked && state !== "blocked" && state !== "imported"}
             className="size-4 accent-[#d49a71] disabled:opacity-30"
-            disabled={locked || state === "blocked" || state === "imported"}
+            disabled={locked || running || state === "blocked" || state === "imported"}
+            title={running ? (question.type === "mcq" ? "AI explanation in progress" : "AI solutions + marking in progress") : undefined}
             type="checkbox"
             onChange={(event) => onPick(question.id, event.target.checked)}
           />
         </label>
-        <button aria-expanded={open} className="flex min-w-0 flex-1 items-center gap-3 py-3 pr-2 text-left" type="button" onClick={() => setOpen(!open)}>
-          <span className="w-7 shrink-0 text-[14px] font-semibold text-[#d8cfc6]">{question.number}</span>
+        <button aria-expanded={open} className="flex min-w-0 flex-1 items-center gap-3 py-3 pr-2 text-left" type="button" onClick={() => { if (open && editing) onEdit(null); setOpen(!open) }}>
+          <span className="min-w-7 shrink-0 text-[14px] font-semibold text-[#d8cfc6]">{question.number}</span>
           <span className="min-w-0 flex-1">
             <span className="block h-7 overflow-hidden [&_.axion-question-math]:truncate [&_.katex-display]:my-0">
               <LatexSegmentPreview className="text-[14px] leading-7 text-[#cfc4b9]" value={first.replace(/\$\$/g, "$").replace(/\\d?frac(?![A-Za-z])/g, "\\tfrac").replace(/\\displaystyle(?![A-Za-z])|\s*\n\s*/g, " ")} />
             </span>
             <span className="mt-0.5 block text-[12px] text-[#7a6d63]">
               {facts.join(" · ")}
-              <span className={cn("ml-2", tone)}>{label}{state === "needs_decision" && left > 1 ? ` (${left})` : ""}</span>
+              <span className={cn("ml-2 inline-flex items-center gap-1.5", tone)}>{running && <Loader2 className="size-3 animate-spin" />}{label}{state === "needs_decision" && left > 1 ? ` (${left})` : ""}</span>
             </span>
           </span>
           <ChevronDown className={cn("size-4 shrink-0 text-[#8f8378] transition-transform", open && "rotate-180")} />
@@ -319,15 +342,53 @@ export const ImportQuestion = memo(function ImportQuestion({ question, batchId, 
           <Link className="text-[#dba476] underline-offset-4 hover:underline" href={`/subjects/${slug}/questions/${entryId}`}>Open question {entryId}</Link>
         </p>
       )}
-      {open && (
+      {open && !entryId && !locked && !running && !isPending(job) && !editing && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-[#3b2a22]/55 px-4 pt-4 sm:px-6">
+          <button className={TOOL} type="button" onClick={() => onEdit(question.id)}><Pencil className="size-3.5" />Edit question</button>
+          {question.parts.length > 1 && (
+            <button className={TOOL} type="button" onClick={() => onArrange(splitAll(settle(question, decisions)))}>
+              <Scissors className="size-3.5" />Split into {plural(question.parts.length, "question")}
+            </button>
+          )}
+          {question.edited && (
+            <button className={cn(TOOL, "border-transparent text-[#8f8378]")} type="button" onClick={() => onRestore(question.id)}><RotateCcw className="size-3.5" />Back to the original</button>
+          )}
+        </div>
+      )}
+      {open && editing && (
+        <EditQuestion decisions={decisions} next={next} question={question} targets={targets} onArrange={onArrange} onDone={() => onEdit(null)} />
+      )}
+      {open && !editing && (
+        <>
         <Details
           batchId={batchId}
           decisions={decisions}
+          job={job}
           locked={locked || Boolean(entryId)}
           question={question}
           onDecide={(change) => onDecide(question.id, change)}
         />
+        {!entryId && state !== "blocked" && (
+          <SolutionPanel
+            batchId={batchId}
+            decisions={decisions}
+            job={job}
+            locked={locked}
+            question={question}
+            saved={saved}
+            onAnswered={onAnswered}
+            onDecide={(change) => onDecide(question.id, change)}
+          />
+        )}
+        </>
       )}
     </article>
   )
-})
+}, (before, after) => (
+  // Polling replaces every job object: only a changed one redraws its question.
+  Object.keys(after).every((key) => (
+    key === "job"
+      ? before.job?.updated_at === after.job?.updated_at && before.job?.status === after.job?.status && before.job?.tokens === after.job?.tokens
+      : before[key] === after[key]
+  ))
+))

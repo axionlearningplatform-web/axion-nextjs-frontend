@@ -1,25 +1,22 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
-import { Bold, Check, ChevronDown, Italic, Plus, Trash2 } from "lucide-react"
+import { useEffect, useId, useMemo, useRef, useState } from "react"
+import { ChevronDown, Plus, Trash2 } from "lucide-react"
 import useSWR from "swr"
 
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip"
-
 import { optionHasContent } from "@/lib/questionText"
-import { uniqueSvgIds } from "@/lib/svgIds"
+import { errorLines } from "@/lib/formErrors"
+import { answersMissing, criteriaPayload, criteriaStatus, diagramsFor, isBlankSolution, preferredSolutionText, syncCriteria } from "@/lib/solutions"
 import { cn, createId } from "@/lib/utils"
 import fetcher from "@/lib/fetcher"
 import { subjectIsMathematics } from "@/lib/subjectMath"
 
 import { Button } from "@/components/ui/button"
 import { PreviewPanel } from "@/components/questionEditor/previewPanel"
-import { SvgVisualEditor } from "@/components/diagram/SvgVisualEditor"
+import { MarkingCriteriaEditor, SolutionDiagrams } from "@/components/questionEditor/AnswerFields"
+import { RichTextArea } from "@/components/questionEditor/RichTextArea"
+import { emptyTikzVisual, isSvgVisual, TikzVisualsEditor, visualHasContent } from "@/components/questionEditor/VisualsEditor"
+import { AnswerPreview, WorkedSolution } from "@/components/WorkedSolution"
 import { LatexSegmentPreview } from "@/components/questionEditor/LatexSegmentPreview"
 import {
   Card,
@@ -34,7 +31,6 @@ import {
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import { DiagramAssistant } from "@/components/diagram/DiagramAssistant"
 import { AiTaggingStatus } from "@/components/tagging/AiTaggingStatus"
 import { selectionFromSuggestions, TaggingWorkspace } from "@/components/tagging/TaggingWorkspace"
 
@@ -103,32 +99,10 @@ const emptyPart = (index = 0, answerModes = ["proof"]) => ({
   solutions: [emptySolution()],
   attachments: [],
   tikz_visuals: [],
-  marking_criteria: [],
+  solution_visuals: [],
+  marking_criteria: syncCriteria(1),
   hints: [],
 })
-
-const emptyTikzVisual = (index = 0) => ({
-  id: createId(),
-  name: `Visual ${index + 1}`,
-  code: "",
-  svg: "",
-  alt_description: "",
-})
-
-// Image → SVG visual: `scene` (the model's structured diagram) + `svg` (rendered in the browser,
-// sanitised by the server before it is stored). No TikZ code.
-const emptySvgVisual = (index = 0) => ({
-  id: createId(),
-  kind: "svg",
-  name: `Visual ${index + 1}`,
-  code: "",
-  svg: "",
-  scene: null,
-  alt_description: "",
-})
-
-const isSvgVisual = (visual) => visual?.kind === "svg"
-const visualHasContent = (visual) => Boolean(String(visual?.code || "").trim() || (isSvgVisual(visual) && visual?.svg))
 
 const emptyMcqOption = (index = 0) => ({
   id: createId(),
@@ -150,298 +124,6 @@ function SectionTitle({ children }) {
   return (
     <div className="font-serif text-[18px] font-medium tracking-[0.01em] text-[#c8bdb6]">
       {children}
-    </div>
-  )
-}
-
-function EditorToolbarButton({
-  onClick,
-  label,
-  shortcut,
-  children,
-}) {
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        type="button"
-        className="inline-flex h-7 min-w-7 items-center justify-center rounded-[4px] px-1.5 text-[#6f6258] transition-colors hover:bg-[#1b1713] hover:text-[#dba476]"
-        onClick={onClick}
-      >
-        {children}
-      </TooltipTrigger>
-
-      <TooltipContent
-        side="top"
-        className="rounded-xl border-[#3b2a22] bg-[#171310] text-[#e5e2e1]"
-      >
-        <div className="flex items-center gap-3">
-          <span>{label}</span>
-
-          {shortcut && (
-            <kbd className="rounded-md border border-[#4a3a30] bg-[#211913] px-2 py-0.5 text-[11px] text-[#ffb595]">
-              {shortcut}
-            </kbd>
-          )}
-        </div>
-      </TooltipContent>
-    </Tooltip>
-  )
-}
-
-function RichTextArea({ value, onValueChange, className, onAfterChange, toolbarHint, ...props }) {
-  const textareaRef = useRef(null)
-
-  function applyWrap({ before, after = before, fallback, block = false }) {
-    const textarea = textareaRef.current
-    if (!textarea) return
-
-    const start = textarea.selectionStart ?? value.length
-    const end = textarea.selectionEnd ?? value.length
-    const selected = value.slice(start, end)
-    let next = value
-    let cursorStart = start
-    let cursorEnd = end
-
-    if (
-      selected &&
-      value.slice(start - before.length, start) === before &&
-      value.slice(end, end + after.length) === after
-    ) {
-      next = `${value.slice(0, start - before.length)}${selected}${value.slice(end + after.length)}`
-      cursorStart = start - before.length
-      cursorEnd = cursorStart + selected.length
-    } else if (selected.startsWith(before) && selected.endsWith(after)) {
-      const unwrapped = selected.slice(before.length, selected.length - after.length)
-      next = `${value.slice(0, start)}${unwrapped}${value.slice(end)}`
-      cursorStart = start
-      cursorEnd = start + unwrapped.length
-    } else {
-      const insert = selected.length ? selected : fallback
-      const opening = block && start > 0 && value[start - 1] !== "\n" ? `\n\n${before}` : before
-      const closing = block && value[end] && value[end] !== "\n" ? `${after}\n\n` : after
-      next = `${value.slice(0, start)}${opening}${insert}${closing}${value.slice(end)}`
-      cursorStart = start + opening.length
-      cursorEnd = cursorStart + insert.length
-    }
-
-    onValueChange(next)
-    onAfterChange?.()
-
-    requestAnimationFrame(() => {
-      textarea.focus()
-      textarea.setSelectionRange(cursorStart, cursorEnd)
-    })
-  }
-
-  function applyRawInsert(insert, cursorOffsetFromEnd = 0) {
-    const textarea = textareaRef.current
-    if (!textarea) return
-    const start = textarea.selectionStart ?? value.length
-    const end = textarea.selectionEnd ?? value.length
-    const next = value.slice(0, start) + insert + value.slice(end)
-    onValueChange(next)
-    onAfterChange?.()
-    const pos = start + insert.length - cursorOffsetFromEnd
-    requestAnimationFrame(() => {
-      textarea.focus()
-      textarea.setSelectionRange(pos, pos)
-    })
-  }
-
-  function handleKeyDown(event) {
-    const isMac = navigator.platform.toUpperCase().includes("MAC")
-    const modifier = isMac ? event.metaKey : event.ctrlKey
-
-    if (modifier && event.key.toLowerCase() === "b") {
-      event.preventDefault()
-      applyWrap({
-        before: "\\textbf{",
-        after: "}",
-        fallback: "text",
-      })
-      return
-    }
-
-    if (modifier && event.key.toLowerCase() === "i") {
-      event.preventDefault()
-      applyWrap({
-        before: "\\textit{",
-        after: "}",
-        fallback: "text",
-      })
-      return
-    }
-
-    if (event.key === "Tab") {
-      const textarea = textareaRef.current
-      if (!textarea) return
-
-      const cursor = textarea.selectionStart
-      const before = value.slice(0, cursor)
-
-      const snippets = {
-        align: `\\begin{align*}
-x &= y \\\\
-x + 1 &= 2
-\\end{align*}`,
-
-        cases: `\\begin{cases}
-
-\\end{cases}`,
-
-        tikz: `\\begin{tikzpicture}
-
-\\end{tikzpicture}`,
-
-        matrix: `\\begin{bmatrix}
-
-\\end{bmatrix}`,
-      }
-
-      for (const key of Object.keys(snippets)) {
-        if (before.endsWith(key)) {
-          event.preventDefault()
-          const replacement = snippets[key]
-          const next = value.slice(0, cursor - key.length) + replacement + value.slice(cursor)
-          onValueChange(next)
-          onAfterChange?.()
-          requestAnimationFrame(() => {
-            textarea.focus()
-            const nl = replacement.indexOf("\n\n")
-            const position = cursor - key.length + (nl >= 0 ? nl + 1 : replacement.length)
-            textarea.setSelectionRange(position, position)
-          })
-          return
-        }
-      }
-    }
-  }
-
-  return (
-    <div className="overflow-hidden rounded-[10px] border border-[#3b2a22]/55 bg-white/[0.035] transition-colors duration-150 focus-within:border-[#7c573a]/55 focus-within:ring-0">
-      <TooltipProvider delayDuration={180}>
-        <div className="flex flex-wrap items-center gap-0.5 border-b border-[#3b2a22]/55 bg-[#181410]/60 px-3 py-2">
-          <EditorToolbarButton
-            label="Bold"
-            shortcut="⌘B"
-            onClick={() =>
-              applyWrap({
-                before: "\\textbf{",
-                after: "}",
-                fallback: "text",
-              })
-            }
-          >
-            <Bold className="size-4" />
-          </EditorToolbarButton>
-          <EditorToolbarButton
-            label="Italic"
-            shortcut="⌘I"
-            onClick={() =>
-              applyWrap({
-                before: "\\textit{",
-                after: "}",
-                fallback: "text",
-              })
-            }
-          >
-            <Italic className="size-4" />
-          </EditorToolbarButton>
-          <span className="mx-1 h-4 w-px bg-[#3b2a22]/60" />
-          <EditorToolbarButton
-            label="Align"
-            shortcut="align+Tab"
-            onClick={() =>
-              applyWrap({
-                before: "\\begin{align*}\n",
-                after: "\n\\end{align*}",
-                fallback: "x &= y",
-                block: true,
-              })
-            }
-          >
-            <span className="font-serif text-[12px]">align</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton
-            label="Fraction"
-            onClick={() => applyRawInsert("\\frac{}{}", 3)}
-          >
-            <span className="font-serif text-[12px]">a/b</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton label="Sqrt" onClick={() => applyRawInsert("\\sqrt{}", 1)}>
-            <span className="font-serif text-[12px]">√</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton label="Superscript" onClick={() => applyRawInsert("^{}")}>
-            <span className="font-serif text-[11px]">xⁿ</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton label="Subscript" onClick={() => applyRawInsert("_{}")}>
-            <span className="font-serif text-[11px]">xₙ</span>
-          </EditorToolbarButton>
-          <span className="mx-1 h-4 w-px bg-[#3b2a22]/60" />
-          <EditorToolbarButton label="Sum" onClick={() => applyRawInsert("\\sum ")}>
-            <span className="font-serif text-[12px]">∑</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton label="Integral" onClick={() => applyRawInsert("\\int ")}>
-            <span className="font-serif text-[12px]">∫</span>
-          </EditorToolbarButton>
-          <span className="mx-1 h-4 w-px bg-[#3b2a22]/60" />
-          <EditorToolbarButton
-            label="Cases"
-            onClick={() =>
-              applyWrap({
-                before: "\\begin{cases}\n",
-                after: "\n\\end{cases}",
-                fallback: "x & x<0\\\\\n0 & \\text{otherwise}",
-                block: true,
-              })
-            }
-          >
-            <span className="font-serif text-[11px]">{`{`}</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton
-            label="Matrix"
-            onClick={() =>
-              applyWrap({
-                before: "\\begin{bmatrix}\n",
-                after: "\n\\end{bmatrix}",
-                fallback: "a & b\\\\\nc & d",
-                block: true,
-              })
-            }
-          >
-            <span className="font-serif text-[11px]">[]</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton
-            label="Colour"
-            onClick={() => applyRawInsert("\\textcolor{red}{}", 1)}
-          >
-            <span className="font-serif text-[11px]">RGB</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton label="Boxed" onClick={() => applyRawInsert("\\boxed{}", 1)}>
-            <span className="font-serif text-[11px]">▢</span>
-          </EditorToolbarButton>
-          <EditorToolbarButton label="Greek θ" onClick={() => applyRawInsert("\\theta")}>
-            <span className="font-serif text-[11px]">θ</span>
-          </EditorToolbarButton>
-          <span className="ml-auto min-w-0 text-[10px] tracking-[0.04em] text-[#6f6258]">
-            {toolbarHint || "LaTeX-first · preview wraps math"}
-          </span>
-        </div>
-        <Textarea
-          ref={textareaRef}
-          onKeyDown={handleKeyDown}
-          className={cn(
-            "rounded-none border-0 bg-transparent px-4 py-3 text-[15px] leading-relaxed text-[#e0d8d0] placeholder:italic placeholder:text-[#4f4945] focus-visible:ring-0",
-            className
-          )}
-          value={value}
-          onChange={(event) => {
-            onValueChange(event.target.value)
-            onAfterChange?.()
-          }}
-          {...props}
-        />
-      </TooltipProvider>
     </div>
   )
 }
@@ -469,16 +151,6 @@ function DropdownSection({ title, summary, children, defaultOpen = false }) {
       </button>
       {isOpen && <div className="border-t border-[#3b2a22]/55 p-4">{children}</div>}
     </div>
-  )
-}
-
-function MarkdownPreview({ value, placeholder = "Preview will appear here." }) {
-  return (
-    <LatexSegmentPreview
-      value={value}
-      emptyMessage={placeholder}
-      className="text-[15px] leading-7"
-    />
   )
 }
 
@@ -650,6 +322,7 @@ function SampleSolutionEditor({
   isMathSubject = true,
   showAnswerMetadata = true,
   compact = false,
+  visuals = [],
 }) {
   const [previewOpen, setPreviewOpen] = useState(false)
 
@@ -688,161 +361,11 @@ function SampleSolutionEditor({
       )}
       {previewOpen && (
         <div className="rounded-[6px] border border-[#3b2a22]/55 bg-[#181410] p-4">
-          <MarkdownPreview value={value} placeholder="Your sample solution preview will appear here." />
+          {isBlankSolution(value) && !visuals.some(visualHasContent)
+            ? <p className="text-[13px] italic text-[#6f6258]">Nothing written yet.</p>
+            : <WorkedSolution editing text={value} visuals={visuals} />}
         </div>
       )}
-    </div>
-  )
-}
-
-function TikzVisualsEditor({ visuals, onChange, subjectId = null, questionId = null }) {
-  const normalized = Array.isArray(visuals) ? visuals : []
-  // "Clear editor" on an SVG visual remounts its editor, so its undo history starts fresh too.
-  const [clears, setClears] = useState({})
-
-  function updateVisual(index, updates) {
-    const next = [...normalized]
-    next[index] = { ...next[index], ...updates }
-    onChange(next)
-  }
-
-  return (
-    <div className="grid gap-3">
-      <div className="flex flex-wrap gap-2">
-        <Button
-          className="w-fit rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-[#dac1b7] hover:bg-[#211913]"
-          type="button"
-          variant="outline"
-          onClick={() => onChange([...normalized, emptyTikzVisual(normalized.length)])}
-        >
-          <Plus className="size-4" />
-          Add TikZ Visual
-        </Button>
-        <Button
-          className="w-fit rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-[#dac1b7] hover:bg-[#211913]"
-          type="button"
-          variant="outline"
-          onClick={() => onChange([...normalized, emptySvgVisual(normalized.length)])}
-        >
-          <Plus className="size-4" />
-          Add SVG Visual (from image)
-        </Button>
-      </div>
-
-      {normalized.length === 0 && (
-        <p className="rounded-2xl border border-[#3b2a22]/55 bg-[#181410] px-4 py-3 text-sm text-[#a28c83]">
-          No visuals added.
-        </p>
-      )}
-
-      {normalized.map((visual, index) => (
-        <details
-          className="group overflow-hidden rounded-2xl border border-[#3b2a22]/55 bg-[#181410]"
-          key={visual.id || index}
-          open={index === normalized.length - 1}
-        >
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 [&::-webkit-details-marker]:hidden">
-            <span className="min-w-0 truncate text-sm font-semibold text-[#e5e2e1]">
-              {visual.name || `Visual ${index + 1}`}
-            </span>
-            <span className="flex items-center gap-2 text-xs text-[#a28c83]">
-              {isSvgVisual(visual)
-                ? (visual.svg ? "SVG · ready" : "SVG · not generated")
-                : (visual.code?.trim() ? "TikZ · code added" : "TikZ · empty")}
-              <ChevronDown className="size-4 transition-transform group-open:rotate-180" />
-            </span>
-          </summary>
-          <div className="grid gap-3 border-t border-[#3b2a22]/55 p-4">
-            {isSvgVisual(visual) ? (
-              <SvgVisualEditor
-                key={`${visual.id}:${clears[visual.id] || 0}`}
-                visual={visual}
-                subjectId={subjectId}
-                onApply={(patch) => updateVisual(index, patch)}
-              />
-            ) : (
-              <DiagramAssistant
-                visual={visual}
-                subjectId={subjectId}
-                questionId={questionId}
-                onApply={(patch) => updateVisual(index, patch)}
-              />
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                className="h-9 min-w-[180px] flex-1 rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-sm text-[#e5e2e1]"
-                placeholder={`Visual ${index + 1}`}
-                value={visual.name || ""}
-                onChange={(event) => updateVisual(index, { name: event.target.value })}
-              />
-              <Button
-                className="rounded-full border-[#3b2a22]/55 bg-white/[0.035] text-xs text-[#dac1b7] hover:bg-[#211913]"
-                size="sm"
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  if (isSvgVisual(visual)) setClears((current) => ({ ...current, [visual.id]: (current[visual.id] || 0) + 1 }))
-                  updateVisual(
-                    index,
-                    isSvgVisual(visual)
-                      ? { svg: "", scene: null, original_scene: null, alt_description: "" }
-                      : { code: "", svg: "", alt_description: "", ai_spec: null }
-                  )
-                }}
-              >
-                Clear editor
-              </Button>
-              <Button
-                className="rounded-full"
-                size="sm"
-                type="button"
-                variant="destructive"
-                onClick={() => onChange(normalized.filter((_, itemIndex) => itemIndex !== index))}
-              >
-                <Trash2 className="size-4" />
-              </Button>
-            </div>
-            {visual.svg && !isSvgVisual(visual) ? (
-              <div
-                className="flex justify-center rounded-2xl border border-[#3b2a22]/55 bg-[#16130f] p-3 [&_svg]:h-auto [&_svg]:max-h-[260px] [&_svg]:max-w-full"
-                aria-label="Rendered diagram"
-                dangerouslySetInnerHTML={{ __html: uniqueSvgIds(visual.svg) }}
-              />
-            ) : null}
-            {!isSvgVisual(visual) && (
-            <details className="group/code" open={Boolean(visual.code?.trim()) && !visual.ai_spec}>
-              <summary className="cursor-pointer list-none text-[12px] text-[#8c8178] hover:text-[#dba476] [&::-webkit-details-marker]:hidden">
-                <ChevronDown className="mr-1 inline size-3.5 transition-transform group-open/code:rotate-180" />
-                TikZ code (optional, for advanced edits)
-              </summary>
-              <Textarea
-                className="mt-2 min-h-[180px] rounded-3xl border-[#3b2a22]/55 bg-white/[0.035] p-5 font-mono text-[13px] leading-relaxed text-[#e5e2e1] focus-visible:ring-[#ffb595]/40"
-                placeholder="Paste TikZ code here, e.g. \\begin{tikzpicture} ..."
-                spellCheck={false}
-                value={visual.code || ""}
-                onChange={(event) => updateVisual(index, { code: event.target.value, svg: "" })}
-              />
-            </details>
-            )}
-            <div className="grid gap-2">
-              <label className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">
-                Alt description {visualHasContent(visual) ? <span className="text-[#d58a64]">*</span> : null}
-              </label>
-              <Textarea
-                className="min-h-[86px] rounded-2xl border-[#3b2a22]/55 bg-white/[0.035] p-4 text-sm leading-relaxed text-[#e5e2e1] focus-visible:ring-[#ffb595]/40"
-                placeholder="Describe the diagram for marking, e.g. structural formula CH3-C(CH3)(Cl)-CH(OH)-C(=O)-O-CH2-CH3."
-                value={visual.alt_description || ""}
-                onChange={(event) => updateVisual(index, { alt_description: event.target.value })}
-              />
-              {visualHasContent(visual) && !visual.alt_description?.trim() ? (
-                <p className="text-xs text-[#d58a64]">
-                  Required for every diagram. This is sent to the marker as diagram context.
-                </p>
-              ) : null}
-            </div>
-          </div>
-        </details>
-      ))}
     </div>
   )
 }
@@ -970,7 +493,7 @@ function solutionsPayload(solutions = []) {
   }))
 }
 
-function SolutionSamplePathwaysEditor({ solutions, onChange }) {
+function SolutionSamplePathwaysEditor({ solutions, onChange, visuals = [] }) {
   const displayedSolutions = useMemo(
     () => normalizeSolutionsForState(solutions),
     [solutions]
@@ -1110,6 +633,7 @@ function SolutionSamplePathwaysEditor({ solutions, onChange }) {
                   value={solution.sample_solution || ""}
                   onChange={(value) => updateSolution(solution.id, { sample_solution: value })}
                   showAnswerMetadata={false}
+                  visuals={diagramsFor(solution.sample_solution, visuals, solution.is_preferred)}
                 />
               </div>
             )}
@@ -1120,57 +644,23 @@ function SolutionSamplePathwaysEditor({ solutions, onChange }) {
   )
 }
 
-function criteriaRowCount(marksField, existingCriteria) {
-  const existingLen = (existingCriteria || []).length
-  if (marksField === "" || marksField == null) {
-    return Math.max(1, existingLen)
-  }
-  const n = Number(marksField)
-  if (!Number.isFinite(n) || n < 1) {
-    return Math.max(1, existingLen)
-  }
-  return n
+/** Changes the text of the preferred solution, where a diagram's line is placed. */
+function editPreferredSolution(solutions, change) {
+  return normalizeSolutionsForState(solutions).map((solution) => (
+    solution.is_preferred ? { ...solution, sample_solution: change(solution.sample_solution) } : solution
+  ))
 }
 
-function normalizeCriteriaRows(marks, existing = []) {
-  const n = Math.max(1, Number(marks) || 1)
-  const rows = Array.isArray(existing) ? [...existing] : []
-  const out = []
-  for (let i = 0; i < n; i += 1) {
-    const prev = rows[i]
-    const text = typeof prev === "string" ? prev : prev?.text || ""
-    out.push({ mark: i + 1, text })
-  }
-  return out
+function criteriaSummary(marks, rows) {
+  const { written, needed, problem } = criteriaStatus(marks, rows)
+  return problem ? `${written}/${needed} written` : "ready"
 }
 
-function MarkingCriteriaFields({ rows, onChange, compact }) {
-  return (
-    <div className="grid gap-3">
-      <p className="text-xs leading-relaxed text-[#a28c83]">
-        Non-mathematics subjects require one criterion per mark (what earns each mark).
-      </p>
-      {rows.map((row, index) => (
-        <Field key={`mc-row-${index}`}>
-          <FieldLabel className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#7a6d63]">Mark {row.mark}</FieldLabel>
-          <RichTextArea
-            className={cn(
-              "min-h-[72px] p-3 text-sm text-[#e0d8d0]",
-              compact && "min-h-[60px]"
-            )}
-            placeholder={`What earns mark ${row.mark}?`}
-            value={row.text || ""}
-            onValueChange={(v) => {
-              const next = [...rows]
-              next[index] = { ...row, text: v }
-              onChange(next)
-            }}
-            toolbarHint="Marking criterion"
-          />
-        </Field>
-      ))}
-    </div>
-  )
+/** Diagrams of the answers: every one drawn, every one described. */
+function answerVisualProblem(source, where) {
+  const visuals = [...(source.solution_visuals || []), ...(source.marking_criteria || []).map((row) => row.visual).filter(Boolean)]
+  if ((source.solution_visuals || []).some((visual) => !visualHasContent(visual))) return `Draw every solution diagram${where}, or remove it.`
+  return hasTikzVisualMissingAltDescription(visuals) ? `Add an alt description for every diagram in the solution and marking criteria${where}.` : ""
 }
 
 function normalizeOptionLetters(options = []) {
@@ -1192,6 +682,7 @@ function McqOptionsEditor({
 }) {
   const normalized = normalizeOptionLetters(options)
   const [opened, setOpened] = useState({})
+  const radioName = useId()
 
   function updateOption(index, patch) {
     const next = [...normalized]
@@ -1205,33 +696,57 @@ function McqOptionsEditor({
     onOptionsChange(next)
     if (removed?.letter === correctOption) {
       onCorrectOptionChange("")
+    } else if (correctOption > removed?.letter) {
+      // The options after the deleted one move up a letter, and so does the correct one.
+      onCorrectOptionChange(String.fromCharCode(correctOption.charCodeAt(0) - 1))
     }
   }
 
+  const answered = normalized.some((option) => option.letter === correctOption)
+
   return (
     <div className="grid gap-4">
-      <div className="grid gap-3">
+      <p
+        className={cn("rounded-[6px] border px-3 py-2 text-[13px]", answered ? "border-emerald-400/25 text-emerald-200" : "border-amber-400/35 text-amber-200")}
+        role="status"
+      >
+        {answered ? `Correct answer: option ${correctOption}` : "No correct answer chosen. Select one option below."}
+      </p>
+      <div aria-label="Correct answer" className="grid gap-3" role="radiogroup">
         {normalized.map((option, index) => {
           const selected = option.letter === correctOption
           const key = option.id || option.letter
           const visuals = option.tikz_visuals || []
           const diagramsOpen = visuals.length > 0 && Boolean(opened[key])
           return (
-            <div className="grid grid-cols-[38px_minmax(0,1fr)_34px] items-center gap-2" key={key}>
-              <button
-                className={cn(
-                  "inline-flex size-9 items-center justify-center rounded-[4px] border text-sm font-semibold transition-colors",
-                  selected
-                    ? "border-emerald-300/60 bg-emerald-500/15 text-emerald-200"
-                    : "border-[#3b2a22]/55 bg-[#181410] text-[#6f6258] hover:border-[#7c573a]/60 hover:text-[#dba476]"
-                )}
-                type="button"
-                onClick={() => onCorrectOptionChange(option.letter)}
-                aria-label={`Mark option ${option.letter} as correct`}
-                title={`Mark option ${option.letter} as correct`}
-              >
-                {selected ? <Check className="size-4" /> : option.letter}
-              </button>
+            <div
+              className={cn("grid grid-cols-1 gap-2 rounded-[8px] border p-3", selected ? "border-emerald-400/45 bg-emerald-500/[0.06]" : "border-[#3b2a22]/55")}
+              key={key}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex min-h-9 min-w-0 cursor-pointer flex-wrap items-center gap-x-2.5 whitespace-nowrap text-[13px]">
+                  <input
+                    checked={selected}
+                    className="size-[18px] accent-emerald-400"
+                    name={`${radioName}-correct`}
+                    type="radio"
+                    onChange={() => onCorrectOptionChange(option.letter)}
+                  />
+                  <span className="font-semibold text-[#e0d8d0]">Option {option.letter}</span>
+                  <span className={selected ? "font-semibold text-emerald-200" : "text-[#8c8178]"}>{selected ? "Correct answer" : "Mark as correct"}</span>
+                </label>
+                <Button
+                  className="size-9 rounded-full p-0"
+                  disabled={normalized.length <= 2}
+                  type="button"
+                  variant="ghost"
+                  onClick={() => deleteOption(index)}
+                  aria-label={`Delete option ${option.letter}`}
+                  title={`Delete option ${option.letter}`}
+                >
+                  <Trash2 className="size-4" />
+                </Button>
+              </div>
               <RichTextArea
                 className="min-h-[58px] p-3 text-sm text-[#e0d8d0]"
                 toolbarHint={`Option ${option.letter}`}
@@ -1239,18 +754,7 @@ function McqOptionsEditor({
                 onValueChange={(value) => updateOption(index, { text: value })}
                 placeholder={visuals.length ? `Text for option ${option.letter} (optional)` : `Option ${option.letter}`}
               />
-              <Button
-                className="size-9 rounded-full p-0"
-                disabled={normalized.length <= 2}
-                type="button"
-                variant="ghost"
-                onClick={() => deleteOption(index)}
-                aria-label={`Delete option ${option.letter}`}
-                title={`Delete option ${option.letter}`}
-              >
-                <Trash2 className="size-4" />
-              </Button>
-              <div className="col-start-2 grid min-w-0 gap-3">
+              <div className="grid min-w-0 gap-3">
                 <button
                   aria-expanded={diagramsOpen}
                   className="flex min-h-8 w-fit items-center gap-1.5 text-[12px] text-[#8c8178] transition-colors hover:text-[#dba476]"
@@ -1301,30 +805,10 @@ function McqOptionsEditor({
           Shuffle options when displaying to students
         </label>
       </div>
-
-      <p className="text-xs text-[#8f8378]">
-        Correct answer: {correctOption || "Select a letter"}
-      </p>
     </div>
   )
 }
 
-
-// Error messages from a failed save that have no inline slot (everything except question_text).
-function serverErrorMessages(errors) {
-  if (!errors || typeof errors !== "object") return []
-  const out = []
-  for (const [field, value] of Object.entries(errors)) {
-    if (field === "question_text") continue
-    const label = field === "detail" || field === "__all__" ? "" : `${field.replaceAll("_", " ")}: `
-    const items = Array.isArray(value) ? value : [value]
-    for (const item of items) {
-      const text = typeof item === "string" ? item : item?.message || item?.msg || ""
-      if (text) out.push(`${label}${text}`)
-    }
-  }
-  return [...new Set(out)]
-}
 
 export function QuestionEditor({
   initialData = null,
@@ -1370,7 +854,8 @@ export function QuestionEditor({
   const [aiTagging, setAiTagging] = useState(null)
   const [suggestionsApplied, setSuggestionsApplied] = useState(false)
   const [useTagMarking, setUseTagMarking] = useState(true)
-  const [rootMarkingCriteria, setRootMarkingCriteria] = useState([])
+  const [rootMarkingCriteria, setRootMarkingCriteria] = useState(() => syncCriteria(1))
+  const [solutionVisuals, setSolutionVisuals] = useState([])
   const [mcqOptions, setMcqOptions] = useState(defaultMcqOptions)
   const [correctOption, setCorrectOption] = useState("")
   const [shuffleOptions, setShuffleOptions] = useState(false)
@@ -1404,13 +889,12 @@ export function QuestionEditor({
   )
   const selectedTags = tags.filter((tag) => tagIds.includes(tag.id))
   const sourcePlaceholder = `e.g. HSC ${subject || lockedSubject?.name || "Chemistry"} 2025`
-  const useCriteriaMode = !useTagMarking
 
   const effectiveMarks = isMcq
     ? 1
     : parts.length
     ? Number(marks) || parts.reduce((total, part) => total + (Number(part.marks) || 0), 0)
-    : Number(marks) || criteriaRowCount(marks, rootMarkingCriteria)
+    : Number(marks) || 1
   const partMarksTotal = parts.reduce((total, part) => total + (Number(part.marks) || 0), 0)
 
   useEffect(() => {
@@ -1475,10 +959,8 @@ export function QuestionEditor({
         solutions: normalizeSolutionsForState(part.solutions || [], part.tag_requirements || [], part.sample_solution || ""),
         attachments: part.attachments || [],
         tikz_visuals: part.tikz_visuals || [],
-        marking_criteria: normalizeCriteriaRows(
-          part.marks || 1,
-          part.marking_criteria || []
-        ),
+        solution_visuals: part.solution_visuals || [],
+        marking_criteria: syncCriteria(part.marks || 1, part.marking_criteria || []),
         hints: [],
       }))
     )
@@ -1491,9 +973,8 @@ export function QuestionEditor({
     setAiTagging(initialData.ai_tagging || null)
     setSuggestionsApplied(false)
     setUseTagMarking(initialData.use_tag_marking !== false)
-    setRootMarkingCriteria(
-      normalizeCriteriaRows(initialData.marks || 1, initialData.marking_criteria || [])
-    )
+    setRootMarkingCriteria(syncCriteria(initialData.marks || 1, initialData.marking_criteria || []))
+    setSolutionVisuals(initialData.solution_visuals || [])
     setMcqOptions(
       initialData.mcq_options?.length
         ? normalizeOptionLetters(initialData.mcq_options)
@@ -1563,15 +1044,17 @@ export function QuestionEditor({
     if (value === "mcq") {
       preMcqMarksRef.current = marks || "1"
       setMarks("1")
-      setRootMarkingCriteria(normalizeCriteriaRows(1, rootMarkingCriteria))
     } else if (questionType === "mcq") {
       const restored = preMcqMarksRef.current || "1"
       setMarks(restored)
-      setRootMarkingCriteria((prev) =>
-        normalizeCriteriaRows(criteriaRowCount(restored, prev), prev)
-      )
+      setRootMarkingCriteria((prev) => syncCriteria(restored, prev))
     }
     setQuestionType(value)
+    if (validationMessage) setValidationMessage("")
+  }
+
+  function updatePart(index, change) {
+    setParts((current) => current.map((part, position) => (position === index ? { ...part, ...change(part) } : part)))
     if (validationMessage) setValidationMessage("")
   }
 
@@ -1596,7 +1079,7 @@ export function QuestionEditor({
         label: part.label,
         lead_text: part.lead_text || "",
         text: part.text,
-        marks: Number(part.marks) || criteriaRowCount(part.marks, part.marking_criteria),
+        marks: Number(part.marks) || 1,
         sample_solution: includeSolutionPathways
           ? (normalizeSolutionsForState(part.solutions || []).find((solution) => solution.is_preferred) || normalizeSolutionsForState(part.solutions || [])[0])?.sample_solution || ""
           : part.sample_solution || "",
@@ -1609,20 +1092,13 @@ export function QuestionEditor({
         solutions: includeSolutionPathways ? solutionsPayload(part.solutions || []) : [],
         attachments: part.attachments || [],
         tikz_visuals: part.tikz_visuals || [],
-        marking_criteria: part.use_tag_marking === false
-          ? normalizeCriteriaRows(
-              criteriaRowCount(part.marks, part.marking_criteria),
-              part.marking_criteria || []
-            )
-          : [],
+        solution_visuals: part.solution_visuals || [],
+        marking_criteria: criteriaPayload(part.marking_criteria),
         hints: [],
       })),
       attachments,
-      marking_criteria: isMcq || parts.length
-        ? []
-        : useCriteriaMode
-          ? normalizeCriteriaRows(criteriaRowCount(marks, rootMarkingCriteria), rootMarkingCriteria)
-          : [],
+      marking_criteria: isMcq || parts.length ? [] : criteriaPayload(rootMarkingCriteria),
+      solution_visuals: !isMcq && parts.length ? [] : solutionVisuals,
       sample_solution: isMcq || parts.length ? "" : includeSolutionPathways ? preferredRootSolution?.sample_solution || "" : sampleSolution,
       answer_modes: isMcq || parts.length ? [] : normalizeAnswerModes(answerModes, answerType, isMathSubject),
       answer_type: isMcq || parts.length ? "proof" : legacyAnswerTypeFromModes(normalizeAnswerModes(answerModes, answerType, isMathSubject)),
@@ -1676,7 +1152,7 @@ export function QuestionEditor({
       if (optionWithEmptySvg) return `Generate the SVG visual in option ${optionWithEmptySvg.letter} from its image, or remove it.`
       const optionWithoutAlt = normalizeOptionLetters(mcqOptions).find((option) => hasTikzVisualMissingAltDescription(option.tikz_visuals))
       if (optionWithoutAlt) return `Add an alt description for the diagram in option ${optionWithoutAlt.letter}.`
-      return ""
+      return answerVisualProblem({ solution_visuals: solutionVisuals }, "") || missingAnswers()
     }
 
     if (parts.length) {
@@ -1690,28 +1166,22 @@ export function QuestionEditor({
       if (partWithEmptySvg) {
         return `Generate every SVG visual in part (${partWithEmptySvg.label || "?"}) from its image, or remove it.`
       }
-      for (const part of parts) {
-        if (part.use_tag_marking !== false) continue
-        const need = criteriaRowCount(part.marks, part.marking_criteria)
-        const crits = normalizeCriteriaRows(need, part.marking_criteria || [])
-        if (crits.some((c) => !String(c.text || "").trim())) {
-          return `Marking criteria required for every mark in part (${part.label || "?"}).`
-        }
-      }
-    } else if (useCriteriaMode) {
-        const crits = normalizeCriteriaRows(criteriaRowCount(marks, rootMarkingCriteria), rootMarkingCriteria)
-        if (crits.some((c) => !String(c.text || "").trim())) {
-          return "Marking criteria required for every mark."
-        }
     }
 
     if (parts.length) {
       const missingPart = parts.find((part) => !String(part.text || "").trim())
       if (missingPart) return `Question text is required for part (${missingPart.label || "?"}).`
-      return ""
     }
 
-    return ""
+    const answered = parts.length
+      ? parts.map((part) => answerVisualProblem(part, ` of part (${part.label || "?"})`)).find(Boolean)
+      : answerVisualProblem({ solution_visuals: solutionVisuals, marking_criteria: rootMarkingCriteria }, "")
+    return answered || missingAnswers()
+  }
+
+  /** New and complete questions need their answers. An older one without them can still be corrected. */
+  function missingAnswers() {
+    return initialData?.id && initialData.incomplete?.length ? "" : answersMissing(payload())
   }
 
   useEffect(() => {
@@ -1722,7 +1192,7 @@ export function QuestionEditor({
     lastDraftPayloadRef.current = nextPayloadKey
     onDraftChange(nextPayload)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialData, subject, subjectId, marks, questionType, level, questionText, sampleSolution, answerType, answerModes, answerValue, tikzCode, diagramSvg, tikzVisuals, importSource, parts, attachments, tagIds, microSkillIds, voiceEnabled, voiceGuidance, solutions, tags, rootMarkingCriteria, useTagMarking, mcqOptions, correctOption, shuffleOptions, explanation])
+  }, [initialData, subject, subjectId, marks, questionType, level, questionText, sampleSolution, answerType, answerModes, answerValue, tikzCode, diagramSvg, tikzVisuals, importSource, parts, attachments, tagIds, microSkillIds, voiceEnabled, voiceGuidance, solutions, tags, rootMarkingCriteria, solutionVisuals, useTagMarking, mcqOptions, correctOption, shuffleOptions, explanation])
 
   return (
     <div className={cn("grid gap-8", !hidePreview && "lg:grid-cols-2")}>
@@ -1854,7 +1324,7 @@ export function QuestionEditor({
                         setMarks(v)
                         if (!isMcq && !parts.length) {
                           setRootMarkingCriteria((prev) =>
-                            normalizeCriteriaRows(criteriaRowCount(v, prev), prev)
+                            Number(v) >= 1 ? syncCriteria(v, prev) : prev
                           )
                         }
                         if (validationMessage) setValidationMessage("")
@@ -1957,12 +1427,29 @@ export function QuestionEditor({
                     </DropdownSection>
                     <DropdownSection
                       title="Explanation"
-                      summary={explanation.trim() ? "ready" : "optional"}
+                      summary={isBlankSolution(explanation) ? "required" : "ready"}
                     >
                       <SampleSolutionEditor
                         value={explanation}
-                        onChange={setExplanation}
+                        onChange={(value) => {
+                          setExplanation(value)
+                          if (validationMessage) setValidationMessage("")
+                        }}
                         showAnswerMetadata={false}
+                        visuals={solutionVisuals}
+                      />
+                    </DropdownSection>
+                    <DropdownSection
+                      title="Explanation Diagrams"
+                      summary={`${solutionVisuals.filter(visualHasContent).length} added`}
+                    >
+                      <SolutionDiagrams
+                        questionId={initialData?.id || null}
+                        subjectId={subjectId ? Number(subjectId) : null}
+                        text={explanation}
+                        visuals={solutionVisuals}
+                        onChange={setSolutionVisuals}
+                        onTextChange={setExplanation}
                       />
                     </DropdownSection>
                   </div>
@@ -2020,7 +1507,7 @@ export function QuestionEditor({
                                   next[index] = {
                                     ...current,
                                     marks: 1,
-                                    marking_criteria: normalizeCriteriaRows(1, current.marking_criteria || []),
+                                    marking_criteria: syncCriteria(1, current.marking_criteria),
                                   }
                                   return next
                                 })
@@ -2039,7 +1526,7 @@ export function QuestionEditor({
                                   marking_criteria:
                                     nextMarks === ""
                                       ? current.marking_criteria || []
-                                      : normalizeCriteriaRows(nextMarks, current.marking_criteria || []),
+                                      : syncCriteria(nextMarks, current.marking_criteria),
                                 }
                                 return next
                               })
@@ -2120,6 +1607,7 @@ export function QuestionEditor({
                             <div className="grid gap-3">
                               <SolutionSamplePathwaysEditor
                                 solutions={part.solutions || []}
+                                visuals={part.solution_visuals}
                                 onChange={(value) => {
                                   const next = [...parts]
                                   next[index] = { ...part, solutions: value }
@@ -2154,6 +1642,7 @@ export function QuestionEditor({
                             <SampleSolutionEditor
                               compact
                               value={part.sample_solution || ""}
+                              visuals={part.solution_visuals}
                               onChange={(value) => {
                                 const next = [...parts]
                                 next[index] = { ...part, sample_solution: value }
@@ -2184,6 +1673,38 @@ export function QuestionEditor({
                           )}
                         </DropdownSection>
 
+                        <DropdownSection
+                          title="Solution Diagrams"
+                          summary={`${(part.solution_visuals || []).filter(visualHasContent).length} added`}
+                        >
+                          <SolutionDiagrams
+                            questionId={initialData?.id || null}
+                            subjectId={subjectId ? Number(subjectId) : null}
+                            text={taggingMode === "full" ? preferredSolutionText(part) : part.sample_solution}
+                            visuals={part.solution_visuals || []}
+                            onChange={(value) => updatePart(index, () => ({ solution_visuals: value }))}
+                            onTextChange={(change) => updatePart(index, (current) => (
+                              taggingMode === "full"
+                                ? { solutions: editPreferredSolution(current.solutions, change) }
+                                : { sample_solution: change(current.sample_solution) }
+                            ))}
+                          />
+                        </DropdownSection>
+
+                        <DropdownSection
+                          title="Marking Criteria"
+                          summary={criteriaSummary(part.marks, part.marking_criteria)}
+                          defaultOpen={Boolean(criteriaStatus(part.marks, part.marking_criteria).problem)}
+                        >
+                          <MarkingCriteriaEditor
+                            marks={part.marks}
+                            questionId={initialData?.id || null}
+                            rows={part.marking_criteria || []}
+                            subjectId={subjectId ? Number(subjectId) : null}
+                            onChange={(rows) => updatePart(index, () => ({ marking_criteria: rows }))}
+                          />
+                        </DropdownSection>
+
                         {showTagging && taggingMode === "full" && (
                           <label className="flex items-center gap-3 rounded-[6px] border border-[#3b2a22]/55 bg-[#15110f] p-3 text-sm text-[#9b8f84]">
                             <input
@@ -2203,31 +1724,6 @@ export function QuestionEditor({
                               </span>
                             </span>
                           </label>
-                        )}
-
-                        {part.use_tag_marking === false && (
-                          <DropdownSection
-                            title="Marking Criteria"
-                            summary={`${(part.marking_criteria || []).filter((c) => String(c.text || "").trim()).length}/${criteriaRowCount(part.marks, part.marking_criteria)}`}
-                            defaultOpen
-                          >
-                            <MarkingCriteriaFields
-                              compact
-                              rows={normalizeCriteriaRows(
-                                criteriaRowCount(part.marks, part.marking_criteria),
-                                part.marking_criteria || []
-                              )}
-                              onChange={(rows) => {
-                                setParts((prev) => {
-                                  const next = [...prev]
-                                  const current = next[index]
-                                  if (!current) return prev
-                                  next[index] = { ...current, marking_criteria: rows }
-                                  return next
-                                })
-                              }}
-                            />
-                          </DropdownSection>
                         )}
 
                         {showTagging && (
@@ -2257,6 +1753,7 @@ export function QuestionEditor({
                         <div className="grid gap-3">
                           <SolutionSamplePathwaysEditor
                             solutions={solutions}
+                            visuals={solutionVisuals}
                             onChange={(value) => {
                               setSolutions(value)
                               if (validationMessage) setValidationMessage("")
@@ -2279,6 +1776,7 @@ export function QuestionEditor({
                       ) : (
                         <SampleSolutionEditor
                           value={sampleSolution}
+                          visuals={solutionVisuals}
                           onChange={(value) => {
                             setSampleSolution(value)
                             if (validationMessage) setValidationMessage("")
@@ -2297,18 +1795,37 @@ export function QuestionEditor({
                         />
                       )}
                     </DropdownSection>
-                    {useCriteriaMode && (
-                      <DropdownSection
-                        title="Marking Criteria"
-                        summary={`${rootMarkingCriteria.filter((c) => String(c.text || "").trim()).length}/${criteriaRowCount(marks, rootMarkingCriteria)}`}
-                        defaultOpen
-                      >
-                        <MarkingCriteriaFields
-                          rows={normalizeCriteriaRows(criteriaRowCount(marks, rootMarkingCriteria), rootMarkingCriteria)}
-                          onChange={setRootMarkingCriteria}
-                        />
-                      </DropdownSection>
-                    )}
+                    <DropdownSection
+                      title="Solution Diagrams"
+                      summary={`${solutionVisuals.filter(visualHasContent).length} added`}
+                    >
+                      <SolutionDiagrams
+                        questionId={initialData?.id || null}
+                        subjectId={subjectId ? Number(subjectId) : null}
+                        text={taggingMode === "full" ? preferredSolutionText({ solutions }) : sampleSolution}
+                        visuals={solutionVisuals}
+                        onChange={setSolutionVisuals}
+                        onTextChange={(change) => (
+                          taggingMode === "full" ? setSolutions((current) => editPreferredSolution(current, change)) : setSampleSolution(change)
+                        )}
+                      />
+                    </DropdownSection>
+                    <DropdownSection
+                      title="Marking Criteria"
+                      summary={criteriaSummary(marks, rootMarkingCriteria)}
+                      defaultOpen
+                    >
+                      <MarkingCriteriaEditor
+                        marks={marks}
+                        questionId={initialData?.id || null}
+                        rows={rootMarkingCriteria}
+                        subjectId={subjectId ? Number(subjectId) : null}
+                        onChange={(rows) => {
+                          setRootMarkingCriteria(rows)
+                          if (validationMessage) setValidationMessage("")
+                        }}
+                      />
+                    </DropdownSection>
                   </div>
                 )}
 
@@ -2388,10 +1905,10 @@ export function QuestionEditor({
                   </p>
                 )}
 
-                {serverErrorMessages(errors).length > 0 && (
+                {errorLines(errors, { except: ["question_text"] }).length > 0 && (
                   // Server-side problems not shown next to a field stay visible until the next save.
                   <div role="alert" className="rounded-[4px] border border-red-500/25 bg-red-500/10 px-4 py-3 text-[13px] leading-relaxed text-red-200">
-                    {serverErrorMessages(errors).map((text) => (
+                    {errorLines(errors, { except: ["question_text"] }).map((text) => (
                       <p key={text}>{text}</p>
                     ))}
                   </div>
@@ -2436,14 +1953,11 @@ export function QuestionEditor({
       </div>
 
       {!hidePreview && (
+        <div className="grid min-w-0 content-start gap-6">
         <PreviewPanel
           attachments={attachments}
           hints={[]}
-          markingCriteria={
-            !isMcq && parts.length === 0 && useCriteriaMode
-              ? normalizeCriteriaRows(criteriaRowCount(marks, rootMarkingCriteria), rootMarkingCriteria)
-              : []
-          }
+          markingCriteria={!isMcq && parts.length === 0 ? rootMarkingCriteria : []}
           marks={effectiveMarks}
           parts={isMcq ? [] : parts}
           questionText={questionText}
@@ -2458,6 +1972,8 @@ export function QuestionEditor({
           mcqOptions={normalizeOptionLetters(mcqOptions)}
           correctOption={correctOption}
         />
+        <AnswerPreview getQuestion={payload} />
+        </div>
       )}
     </div>
   )

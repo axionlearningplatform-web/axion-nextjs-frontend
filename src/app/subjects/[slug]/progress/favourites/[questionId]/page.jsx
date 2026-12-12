@@ -9,12 +9,12 @@ import HandwritingCanvas from "@/components/answering/HandwritingCanvas"
 import SaveQuestionModal from "@/components/favourites/SaveQuestionModal"
 import fetcher from "@/lib/fetcher"
 import { optionsGridClass, partLabel, partVisuals } from "@/lib/questionText"
+import { MarkdownMath } from "@/components/MarkdownMath"
 import { McqOptionDiagrams } from "@/components/McqOptionDiagrams"
 import { cn } from "@/lib/utils"
 import {
   Attachment,
   DiagramSvg,
-  MarkdownMath,
   PartLead,
   MarkingCriteriaSummary,
   SampleAnswers,

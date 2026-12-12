@@ -26,10 +26,34 @@ export function openNeeds(question, decisions) {
   return (question.needs || []).filter((need) => !isSettled(need, decisions))
 }
 
-/** blocked | imported | needs_decision | ready */
+/** What the teacher must settle before an answer can be written. The correct option is worked out with the answer. */
+export function openPoints(question, decisions) {
+  return openNeeds(question, decisions).filter((need) => need.kind !== "correct_option")
+}
+
+/** Is an answer being written? */
+export const isPending = (job) => ["queued", "generating", "validating"].includes(job?.status)
+
+/** The solution and marking criteria (or explanation): missing | running | ready | needs_review | outdated | failed | mismatch */
+export function answerState(decisions, job) {
+  if (!job) return "missing"
+  if (isPending(job)) return "running"
+  // The question was edited after its answer was written. A teacher's own answer is theirs to check, not to overwrite.
+  if (job.outdated) return job.manual ? "needs_review" : "outdated"
+  if (job.status === "ready" && decisions?.correct_option && job.correct_option && decisions.correct_option !== job.correct_option) return "mismatch"
+  return job.status
+}
+
+const ANSWER_LABELS = { missing: "NOT WRITTEN", running: "IN PROGRESS", ready: "READY", needs_review: "NEEDS REVIEW", failed: "FAILED", mismatch: "NEEDS REVIEW", outdated: "QUESTION CHANGED" }
+
+export function answerLabel(question, state) {
+  return `${question.type === "mcq" ? "AI EXPLANATION" : "AI SOLUTION + MARKING"}: ${ANSWER_LABELS[state]}`
+}
+
+/** blocked | imported | needs_decision | ready: the question itself, without its answer */
 export function questionState(question, decisions, entryId) {
   if (entryId) return "imported"
-  const open = openNeeds(question, decisions)
+  const open = openPoints(question, decisions)
   if (open.some((need) => need.kind === "blocked")) return "blocked"
   return open.length ? "needs_decision" : "ready"
 }

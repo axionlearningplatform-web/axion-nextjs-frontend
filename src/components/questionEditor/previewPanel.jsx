@@ -81,19 +81,50 @@ function tikzSource(code) {
   return `\\begin{tikzpicture}\n${source}\n\\end{tikzpicture}`
 }
 
+// Diagrams already drawn, by code: the same one shown again (edited, split or copied questions) appears at once.
+const drawn = new Map()
+const drawing = new Map()
+const DRAWN_LIMIT = 300
+
+function drawOnServer(code) {
+  if (drawn.has(code)) return Promise.resolve(drawn.get(code))
+  if (drawing.has(code)) return drawing.get(code)
+  const job = fetch(TIKZ_PREVIEW_URL, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tikz_code: code }),
+  }).then(async (response) => {
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      const error = new Error(data.latex_error || data.detail || "TikZ backend preview failed.")
+      error.generatedTex = data.generated_tex || ""
+      error.compilerOutput = data.compiler_output || ""
+      throw error
+    }
+    if (data.svg) {
+      if (drawn.size >= DRAWN_LIMIT) drawn.delete(drawn.keys().next().value)
+      drawn.set(code, data.svg)
+    }
+    return data.svg || ""
+  }).finally(() => drawing.delete(code))
+  drawing.set(code, job)
+  return job
+}
+
 /** `server`: skip the in-browser renderer and show exactly what the server will save. */
 export function TikzInlinePreview({ code, server = false }) {
   const debouncedCode = useDebouncedValue(code, 650)
   const browserCode = useMemo(() => tikzSource(debouncedCode), [debouncedCode])
   const [renderStatus, setRenderStatus] = useState({ code: "", failed: false })
-  const [backendPreview, setBackendPreview] = useState({
-    code: "",
-    status: "idle",
-    svg: "",
+  const [backendPreview, setBackendPreview] = useState(() => ({
+    code: server && drawn.has(code) ? tikzSource(code) : "",
+    status: server && drawn.has(code) ? "success" : "idle",
+    svg: (server && drawn.get(code)) || "",
     error: "",
     generatedTex: "",
     compilerOutput: "",
-  })
+  }))
   const renderFailed = server || (renderStatus.code === browserCode && renderStatus.failed)
   const browserSucceeded = Boolean(browserCode) &&
     renderStatus.code === browserCode &&
@@ -142,9 +173,9 @@ export function TikzInlinePreview({ code, server = false }) {
 
   useEffect(() => {
     if (!renderFailed || !debouncedCode?.trim()) return
-    const controller = new AbortController()
+    let current = true
     const timeout = window.setTimeout(() => {
-      setBackendPreview({
+      if (!drawn.has(debouncedCode)) setBackendPreview({
         code: browserCode,
         status: "loading",
         svg: "",
@@ -153,32 +184,20 @@ export function TikzInlinePreview({ code, server = false }) {
         compilerOutput: "",
       })
 
-      fetch(TIKZ_PREVIEW_URL, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tikz_code: debouncedCode }),
-        signal: controller.signal,
-      })
-        .then(async (response) => {
-          const data = await response.json().catch(() => ({}))
-          if (!response.ok) {
-            const error = new Error(data.latex_error || data.detail || "TikZ backend preview failed.")
-            error.generatedTex = data.generated_tex || ""
-            error.compilerOutput = data.compiler_output || ""
-            throw error
-          }
+      drawOnServer(debouncedCode)
+        .then((svg) => {
+          if (!current) return
           setBackendPreview({
             code: browserCode,
             status: "success",
-            svg: data.svg || "",
+            svg,
             error: "",
             generatedTex: "",
             compilerOutput: "",
           })
         })
         .catch((error) => {
-          if (error.name === "AbortError") return
+          if (!current) return
           setBackendPreview({
             code: browserCode,
             status: "error",
@@ -192,7 +211,7 @@ export function TikzInlinePreview({ code, server = false }) {
 
     return () => {
       window.clearTimeout(timeout)
-      controller.abort()
+      current = false
     }
   }, [browserCode, debouncedCode, renderFailed])
 

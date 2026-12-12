@@ -26,15 +26,17 @@ import {
   X,
 } from "lucide-react"
 
+import { MarkdownMath } from "@/components/MarkdownMath"
+import { CriteriaList, WorkedSolution } from "@/components/WorkedSolution"
 import HandwritingCanvas from "@/components/answering/HandwritingCanvas"
 import { useAuth } from "@/components/authProvider"
 import SaveQuestionModal from "@/components/favourites/SaveQuestionModal"
 import fetcher from "@/lib/fetcher"
 import { cn, createId as createUploadId } from "@/lib/utils"
-import { BOOKLET_MACROS, formatQuestionText, optionsGridClass, partLabel, partVisuals } from "@/lib/questionText"
+import { optionsGridClass, partLabel, partVisuals } from "@/lib/questionText"
 import { McqOptionDiagrams } from "@/components/McqOptionDiagrams"
 import { uniqueSvgIds } from "@/lib/svgIds"
-import { subjectIsMathematics } from "@/lib/subjectMath"
+import { diagramsFor, isBlankSolution, relabelOptions } from "@/lib/solutions"
 import { exportStrokeDataForStorage } from "@/services/handwriting/answer_export"
 import { pagesToPdf } from "@/services/scanner/imageIO"
 
@@ -348,77 +350,6 @@ async function parseJsonResponse(response) {
       status: response.status,
     }
   }
-}
-
-function prepareMarkdown(value) {
-  return String(value || "")
-    .replace(/\r\n?/g, "\n")
-    .replace(/\\textbf\{([^{}]*)\}/g, "**$1**")
-    .replace(/\\textit\{([^{}]*)\}/g, "*$1*")
-    .replace(/\\\[((?:.|\n)*?)\\\]/g, (_, expression) => `$$\n${expression.trim()}\n$$`)
-    .replace(/\\\((.+?)\\\)/g, (_, expression) => `$${expression.trim()}$`)
-    .split("\n")
-    .map((line) => {
-      const trimmedRight = line.replace(/\s+$/g, "")
-      return trimmedRight.replace(
-        /^(\s*)\*\*(\d+)\.\s+(.+?)\*\*$/,
-        "$1$2. **$3**"
-      )
-    })
-    .join("\n")
-    .replace(/(?<!\n)\n(?!\n)/g, "  \n")
-}
-
-function latexFirstPrepare(value) {
-  const raw = String(value || "")
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.includes("$$")) return raw
-  if (trimmed.startsWith("\\begin") && !trimmed.startsWith("$")) {
-    return `\n$$\n${trimmed}\n$$\n`
-  }
-  return raw
-}
-
-export function MarkdownMath({ children, className }) {
-  const markdown = prepareMarkdown(latexFirstPrepare(formatQuestionText(children, { markdown: true })))
-
-  return (
-    <div className={cn("axion-question-math prose prose-invert max-w-none text-[#eee9e4]", className)}>
-      <ReactMarkdown
-        remarkPlugins={[remarkMath]}
-        rehypePlugins={[[rehypeKatex, { macros: BOOKLET_MACROS, strict: "ignore" }]]}
-        components={{
-          p: ({ children: nodeChildren }) => (
-            <p className="my-4 first:mt-0 last:mb-0">{nodeChildren}</p>
-          ),
-          ol: ({ children: nodeChildren }) => (
-            <ol className="my-5 list-outside list-decimal space-y-1.5 pl-6">
-              {nodeChildren}
-            </ol>
-          ),
-          ul: ({ children: nodeChildren }) => (
-            <ul className="my-5 list-outside list-disc space-y-1.5 pl-6">
-              {nodeChildren}
-            </ul>
-          ),
-          li: ({ children: nodeChildren }) => (
-            <li className="pl-1 marker:text-[#8f8982]">{nodeChildren}</li>
-          ),
-          strong: ({ children: nodeChildren }) => (
-            <strong className="font-semibold text-[#f3ede6]">{nodeChildren}</strong>
-          ),
-          em: ({ children: nodeChildren }) => (
-            <em className="italic text-[#efe4da]">{nodeChildren}</em>
-          ),
-          code: ({ children: nodeChildren }) => (
-            <code className="whitespace-pre-wrap break-words">{nodeChildren}</code>
-          ),
-        }}
-      >
-        {markdown}
-      </ReactMarkdown>
-    </div>
-  )
 }
 
 // Short inline text with maths in $...$ (remark-math renders $...$ directly;
@@ -951,51 +882,48 @@ export function PartLead({ part }) {
 }
 
 function sampleAnswersForQuestion(question, markingResult = null) {
+  function answer(source, matched, label) {
+    const solution = solutionForMatch(source?.solutions || [], matched)
+    const content = String(solution?.sample_solution || source?.sample_solution || "").trim()
+    const visuals = diagramsFor(content, source?.solution_visuals, !solution || solution.is_preferred || source.solutions.length === 1)
+    return { content, visuals, label: label(solution?.name) }
+  }
+  const written = (item) => !isBlankSolution(item.content) || item.visuals.some((visual) => visual.svg)
+
   const partAnswers = (question?.parts || [])
     .map((part, index) => {
       const resultPart = (markingResult?.parts || []).find(
         (item) => String(item.label || "").trim().toLowerCase() === String(part.label || "").trim().toLowerCase()
       )
-      const solution = solutionForMatch(part.solutions || [], resultPart?.matched_solution)
-      return {
-        content: String(solution?.sample_solution || part.sample_solution || "").trim(),
-        label: solution?.name
-          ? `Part ${partLabel(part.label, index)} — ${solution.name}`
-          : `Part ${partLabel(part.label, index)}`,
-      }
+      const title = `Part ${partLabel(part.label, index)}`
+      return answer(part, resultPart?.matched_solution, (name) => (name && name !== "Main Solution" ? `${title}: ${name}` : title))
     })
-    .filter((item) => item.content)
-
+    .filter(written)
   if (partAnswers.length) return partAnswers
 
-  const rootSolution = solutionForMatch(question?.solutions || [], markingResult?.parts?.[0]?.matched_solution || markingResult?.matched_solution)
-  const wholeQuestionAnswer = String(rootSolution?.sample_solution || question?.sample_solution || "").trim()
-  return wholeQuestionAnswer
-    ? [{ content: wholeQuestionAnswer, label: rootSolution?.name || "Sample answer" }]
-    : []
+  return [
+    answer(question, markingResult?.parts?.[0]?.matched_solution || markingResult?.matched_solution, (name) => (name && name !== "Main Solution" ? name : "")),
+  ].filter(written)
 }
 
 export function SampleAnswers({ markingResult = null, question }) {
+  if (question?.question_type === "mcq") {
+    return question.correct_option ? <McqAnswer correctOption={question.correct_option} explanation={question.explanation} visuals={question.solution_visuals} /> : null
+  }
   const sampleAnswers = sampleAnswersForQuestion(question, markingResult)
   if (!sampleAnswers.length) return null
 
   return (
     <section className="mt-5 rounded-[3px] border border-[#7c573a]/35 bg-[#17110e] p-5">
-      <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#dba476]">
-        Sample answers
-      </p>
+      <h2 className="text-[15px] font-semibold text-[#dba476]">Worked solution</h2>
       <div className="mt-4 grid gap-4">
-        {sampleAnswers.map((answer) => (
+        {sampleAnswers.map((answer, index) => (
           <article
-            key={answer.label}
-            className="rounded-[4px] border border-white/[0.06] bg-[#120f0d] p-4"
+            key={`${index}-${answer.label}`}
+            className="min-w-0 rounded-[4px] border border-white/[0.06] bg-[#120f0d] p-4"
           >
-            <p className="mb-3 text-[12px] font-semibold uppercase tracking-[0.1em] text-[#8f8982]">
-              {answer.label}
-            </p>
-            <MarkdownMath className="text-[13px] leading-relaxed text-[#d8c4b0]">
-              {answer.content}
-            </MarkdownMath>
+            {answer.label && <h3 className="mb-3 text-[13px] font-semibold text-[#b5a89d]">{answer.label}</h3>}
+            <WorkedSolution text={answer.content} visuals={answer.visuals} />
           </article>
         ))}
       </div>
@@ -1003,46 +931,24 @@ export function SampleAnswers({ markingResult = null, question }) {
   )
 }
 
+/** Short answer questions only: what each mark was for. */
 export function MarkingCriteriaSummary({ question }) {
-  if (subjectIsMathematics({ name: question?.subject })) return null
-
-  const partRows = (question?.parts || [])
-    .map((part, index) => ({
-      label: `Part ${partLabel(part.label, index)}`,
-      rows: part.marking_criteria || [],
-    }))
-    .filter((item) => item.rows.some((row) => String(row.text || "").trim()))
-
-  const rows = partRows.length
-    ? partRows
-    : [{
-        label: "Question",
-        rows: question?.marking_criteria || [],
-      }].filter((item) => item.rows.some((row) => String(row.text || "").trim()))
-
-  if (!rows.length) return null
+  if (!question || question.question_type === "mcq") return null
+  const written = (group) => group.rows.some((row) => String(row.text || "").trim())
+  const partRows = (question.parts || [])
+    .map((part, index) => ({ label: `Part ${partLabel(part.label, index)}`, rows: part.marking_criteria || [] }))
+    .filter(written)
+  const groups = partRows.length ? partRows : [{ label: "", rows: question.marking_criteria || [] }].filter(written)
+  if (!groups.length) return null
 
   return (
     <section className="mt-5 rounded-[3px] border border-white/[0.06] bg-[#171410] p-5">
-      <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#8f8982]">
-        Marking criteria
-      </p>
+      <h2 className="text-[15px] font-semibold text-[#b5a89d]">Marking criteria</h2>
       <div className="mt-4 grid gap-4">
-        {rows.map((group) => (
-          <article key={group.label} className="rounded-[4px] border border-white/[0.06] bg-[#120f0d] p-4">
-            <p className="mb-3 text-[12px] font-semibold uppercase tracking-[0.1em] text-[#8f8982]">
-              {group.label}
-            </p>
-            <ul className="grid gap-2">
-              {group.rows.map((row, index) => (
-                <li key={`${row.mark || index}-${row.text}`} className="text-[13px] leading-relaxed text-[#9b8f84]">
-                  <span className="text-[#dba476]">{row.mark || index + 1} mark:</span>{" "}
-                  <MarkdownMath className="inline-block max-w-full [&_p]:my-0 [&_p]:inline">
-                    {row.text || ""}
-                  </MarkdownMath>
-                </li>
-              ))}
-            </ul>
+        {groups.map((group, index) => (
+          <article key={`${index}-${group.label}`} className="min-w-0 rounded-[4px] border border-white/[0.06] bg-[#120f0d] p-4">
+            {group.label && <h3 className="mb-3 text-[13px] font-semibold text-[#b5a89d]">{group.label}</h3>}
+            <CriteriaList rows={group.rows} />
           </article>
         ))}
       </div>
@@ -1050,9 +956,19 @@ export function MarkingCriteriaSummary({ question }) {
   )
 }
 
-function McqResultCard({ result }) {
+function McqAnswer({ correctOption, explanation, visuals }) {
+  return (
+    <section className="mt-5 min-w-0 rounded-[3px] border border-[#7c573a]/35 bg-[#17110e] p-5">
+      <h2 className="mb-3 text-[15px] font-semibold text-[#dba476]">Correct answer: {correctOption}</h2>
+      <WorkedSolution text={explanation} visuals={visuals} />
+    </section>
+  )
+}
+
+function McqResultCard({ result, options = [] }) {
   if (!result) return null
   const correct = Boolean(result.correct)
+  const right = options.find((option) => (option.answer_letter || option.letter) === result.correct_option)
   return (
     <div
       className={cn(
@@ -1066,11 +982,10 @@ function McqResultCard({ result }) {
         {correct ? <Check className="size-5" /> : <X className="size-5" />}
         {correct ? "Correct!" : "Incorrect"}
       </p>
-      {result.explanation && (
-        <MarkdownMath className="mt-3 text-[14px] leading-relaxed text-[#c4b5a8]">
-          {result.explanation}
-        </MarkdownMath>
+      {result.correct_option && (
+        <p className="mt-2 text-[14px] text-[#e8e4dc]">Correct answer: {right?.display_letter || result.correct_option}</p>
       )}
+      <div className="mt-3"><WorkedSolution text={relabelOptions(result.explanation, options)} visuals={result.solution_visuals} /></div>
     </div>
   )
 }
@@ -2325,7 +2240,7 @@ function QuestionView({
                     </button>
                   )
                 })}
-                <div className="col-span-full empty:hidden"><McqResultCard result={markingResult} /></div>
+                <div className="col-span-full empty:hidden"><McqResultCard options={question.mcq_options} result={markingResult} /></div>
                 {markingError && (
                   <p className="col-span-full rounded-[4px] border border-[#d99658]/25 bg-[#d99658]/10 px-4 py-3 text-[13px] text-[#d99658]">
                     {markingError}
